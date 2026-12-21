@@ -13,8 +13,9 @@ use crate::frame::{ColorRange, ColorSpace, CpuFrameMut, CpuFrameRef, FrameDesc, 
 use bt709::{
     nv12_to_yuv420p_uv_row_scalar, rgb_row_to_yuv444_scalar, rgb_row_to_yuyv_scalar,
     rgb_to_nv12_scalar, rgb_to_yuv420p_scalar, swap_rb_row_scalar, upsample_chroma_2x_h,
-    upsample_chroma_2x2_row, yuv420p_to_nv12_uv_row_scalar, yuv444_row_to_rgb_scalar,
-    yuv444p_to_nv12_uv_row_scalar, yuv444p_to_yuv420p_uv_row_scalar, yuyv_to_nv12_scalar,
+    upsample_chroma_2x_v, upsample_chroma_2x2_row, yuv420p_to_nv12_uv_row_scalar,
+    yuv444_row_to_rgb_scalar, yuv444p_to_nv12_uv_row_scalar, yuv444p_to_yuv420p_uv_row_scalar,
+    yuyv_to_nv12_scalar,
 };
 use filter::{RingBufferScaler, scale_h_rgba_to_u16_scalar, scale_h_u8_to_u16_scalar};
 
@@ -48,6 +49,14 @@ struct CachedScalers {
 }
 
 /// Pure-Rust CPU video color converter and scaler with runtime AVX2 dispatch on x86_64.
+///
+/// # Chroma resampling
+///
+/// - Subsampled chroma is centered between its luma samples at an exact 2:1 ratio, including for
+///   odd sizes, where `libswscale` stretches it over the frame instead.
+/// - Same-size conversions that reduce the chroma resolution average each 2x2 (4:2:0) or 2x1
+///   (4:2:2) block like `SWS_AREA`, which is sharper than the wider `SWS_BILINEAR` filter.
+/// - Resizing applies [`ScalerConfig::filter`] to chroma as well as luma.
 pub struct CpuScaler {
     config: ScalerConfig,
     use_avx2: bool,
@@ -1123,6 +1132,18 @@ fn extract_v_plane_row<'a>(src: &'a CpuFrameRef<'_>, cy: usize, scratch: &'a mut
     }
 }
 
+/// Returns the nearest and second-nearest 4:2:0 chroma rows for luma row `y` of `h`.
+fn chroma_420_rows(y: usize, h: usize) -> (usize, usize) {
+    let last = h.div_ceil(2) - 1;
+    let near = (y / 2).min(last);
+    let far = if y.is_multiple_of(2) {
+        near.saturating_sub(1)
+    } else {
+        (near + 1).min(last)
+    };
+    (near, far)
+}
+
 /// Extracts full-width `U` and `V` rows for luma row `y` from any YUV source frame.
 #[allow(clippy::too_many_arguments)]
 fn extract_chroma_444_row(
@@ -1158,13 +1179,7 @@ fn extract_chroma_444_row(
             upsample_chroma_2x_h(&v_half0[..cw], &mut out_v[..w]);
         }
         PixelFormat::Nv12 | PixelFormat::Yuv420p => {
-            let ch = h.div_ceil(2);
-            let near_cy = (y / 2).min(ch - 1);
-            let far_cy = if y.is_multiple_of(2) {
-                near_cy.saturating_sub(1)
-            } else {
-                (near_cy + 1).min(ch - 1)
-            };
+            let (near_cy, far_cy) = chroma_420_rows(y, h);
             let u_near = extract_u_plane_row(src, near_cy, u_half0);
             let v_near = extract_v_plane_row(src, near_cy, v_half0);
             if near_cy == far_cy {
@@ -1229,20 +1244,40 @@ fn convert_same_size_yuv_chroma(
             let dp = dst.plane_mut(0);
             let d_cw = w / 2;
             for y in 0..h {
-                extract_chroma_444_row(
-                    src, y, out_u, out_v, u_half0, u_half1, v_half0, v_half1, tmp_u_b, tmp_v_b,
-                );
+                if src.format() == PixelFormat::Yuv444p {
+                    extract_chroma_444_row(
+                        src, y, out_u, out_v, u_half0, u_half1, v_half0, v_half1, tmp_u_b, tmp_v_b,
+                    );
+                    for cx in 0..d_cw {
+                        let x0 = cx * 2;
+                        out_u[cx] =
+                            ((u16::from(out_u[x0]) + u16::from(out_u[x0 + 1]) + 1) >> 1) as u8;
+                        out_v[cx] =
+                            ((u16::from(out_v[x0]) + u16::from(out_v[x0 + 1]) + 1) >> 1) as u8;
+                    }
+                } else {
+                    // 4:2:0 and 4:2:2 share a chroma width, so only interpolate vertically: a
+                    // round trip through full width would blur chroma horizontally.
+                    let (near_cy, far_cy) = chroma_420_rows(y, h);
+                    upsample_chroma_2x_v(
+                        extract_u_plane_row(src, near_cy, u_half0),
+                        extract_u_plane_row(src, far_cy, u_half1),
+                        &mut out_u[..d_cw],
+                    );
+                    upsample_chroma_2x_v(
+                        extract_v_plane_row(src, near_cy, v_half0),
+                        extract_v_plane_row(src, far_cy, v_half1),
+                        &mut out_v[..d_cw],
+                    );
+                }
                 let drow = &mut dp[y * ds..y * ds + w * 2];
-                // Interleave Y from src and averaged UV pairs into YUYV.
                 let sy = extract_y_row(src, y, tmp_u_b);
                 for cx in 0..d_cw {
                     let x0 = cx * 2;
                     drow[cx * 4] = sy[x0];
-                    drow[cx * 4 + 1] =
-                        ((u16::from(out_u[x0]) + u16::from(out_u[x0 + 1]) + 1) >> 1) as u8;
+                    drow[cx * 4 + 1] = out_u[cx];
                     drow[cx * 4 + 2] = sy[x0 + 1];
-                    drow[cx * 4 + 3] =
-                        ((u16::from(out_v[x0]) + u16::from(out_v[x0 + 1]) + 1) >> 1) as u8;
+                    drow[cx * 4 + 3] = out_v[cx];
                 }
             }
         }
@@ -1529,5 +1564,46 @@ mod tests {
         let src2 = make_pattern_rgba(80, 46, false);
         let mut dst2 = CpuFrame::new(40, 24, PixelFormat::Bgra).unwrap();
         scaler.scale(&src2.as_ref(), &mut dst2.as_mut()).unwrap();
+    }
+
+    /// Converts an NV12 frame whose `U` samples are `u` (row by row) at the same size.
+    fn convert_nv12_u(w: u32, h: u32, u: &[u8], dst_fmt: PixelFormat) -> CpuFrame {
+        let mut src = CpuFrame::new(w, h, PixelFormat::Nv12).unwrap();
+        for (uv, &value) in src.plane_mut(1).as_chunks_mut::<2>().0.iter_mut().zip(u) {
+            *uv = [value, 128];
+        }
+        let mut dst = CpuFrame::new(w, h, dst_fmt).unwrap();
+        CpuScaler::default()
+            .scale(&src.as_ref(), &mut dst.as_mut())
+            .unwrap();
+        dst
+    }
+
+    #[test]
+    fn odd_sizes_interpolate_last_chroma_sample() {
+        let u = [16, 16, 240];
+        let expected = [16, 16, 16, 72, 184];
+        // One chroma row takes the horizontal-only path; two take the 2x2 path.
+        let one_row = convert_nv12_u(5, 1, &u, PixelFormat::Yuv444p);
+        assert_eq!(one_row.plane(1), expected);
+        let two_rows = convert_nv12_u(5, 3, &[u, u].concat(), PixelFormat::Yuv444p);
+        for row in two_rows.plane(1).chunks(5) {
+            assert_eq!(row, expected);
+        }
+        let column = convert_nv12_u(1, 5, &u, PixelFormat::Yuv444p);
+        assert_eq!(column.plane(1), expected);
+
+        let single = convert_nv12_u(1, 1, &[200], PixelFormat::Yuv444p);
+        assert_eq!(single.plane(1), [200]);
+    }
+
+    #[test]
+    fn nv12_to_yuyv_keeps_horizontal_chroma() {
+        let u = [16, 16, 240, 240, 16, 240, 16, 16];
+        let dst = convert_nv12_u(16, 4, &[u, u].concat(), PixelFormat::Yuyv);
+        for row in dst.plane(0).chunks(32) {
+            let row_u: Vec<u8> = row.iter().skip(1).step_by(4).copied().collect();
+            assert_eq!(row_u, u);
+        }
     }
 }

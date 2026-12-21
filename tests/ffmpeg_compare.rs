@@ -1,7 +1,20 @@
 #![cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
 
-use ffmpeg_rs::ffmpeg_oracle::{SWS_REFERENCE_FLAGS, SwsOracle};
-use ffmpeg_rs::{CpuFrame, CpuFrameRef, CpuScaler, PixelFormat, VideoScaler};
+use std::ffi::c_int;
+
+use ffmpeg_rs::ffmpeg_oracle::{SWS_BOX_REFERENCE_FLAGS, SWS_REFERENCE_FLAGS, SwsOracle, raw};
+use ffmpeg_rs::{
+    CpuFrame, CpuFrameRef, CpuScaler, PixelFormat, ScaleFilter, ScalerConfig, VideoScaler,
+};
+
+const ALL_FORMATS: [PixelFormat; 6] = [
+    PixelFormat::Bgra,
+    PixelFormat::Rgba,
+    PixelFormat::Yuyv,
+    PixelFormat::Yuv420p,
+    PixelFormat::Yuv444p,
+    PixelFormat::Nv12,
+];
 
 /// Returns the maximum absolute per-byte difference between two equally sized planes.
 fn max_abs_diff(a: &[u8], b: &[u8]) -> u8 {
@@ -93,6 +106,110 @@ fn make_synthetic_frame(w: u32, h: u32, format: PixelFormat, align: usize) -> Cp
     dst
 }
 
+/// High-frequency test content, which exposes filter differences that smooth gradients hide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sharp {
+    /// Independent noise in every sample.
+    Noise,
+    /// Saturated blocks with edges at odd positions, like text and UI borders.
+    Edges,
+    /// Noise that only varies horizontally (all rows are equal).
+    NoiseColumns,
+    /// Noise that only varies vertically (all columns are equal).
+    NoiseRows,
+}
+
+/// Returns the bytes per horizontally repeating group of samples in plane `p`.
+fn group_bytes(format: PixelFormat, p: usize) -> usize {
+    match (format, p) {
+        (PixelFormat::Bgra | PixelFormat::Rgba | PixelFormat::Yuyv, _) => 4,
+        (PixelFormat::Nv12, 1) => 2,
+        _ => 1,
+    }
+}
+
+/// Builds a deterministic sharp frame directly in `format`, without converting it from RGB.
+fn make_sharp_frame(w: u32, h: u32, format: PixelFormat, kind: Sharp) -> CpuFrame {
+    let mut frame = CpuFrame::with_stride_alignment(w, h, format, 64).unwrap();
+    let (lo, hi) = if format.is_rgb() { (0, 255) } else { (16, 235) };
+    let noise = |x: usize, y: usize, p: usize| {
+        let mut v = (x as u32)
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add((y as u32).wrapping_mul(0x85EB_CA77))
+            .wrapping_add((p as u32).wrapping_mul(0xC2B2_AE3D));
+        v = (v ^ (v >> 15)).wrapping_mul(0x2C1B_3C6D);
+        v = (v ^ (v >> 12)).wrapping_mul(0x297A_2D39);
+        lo + (v ^ (v >> 15)) % (hi - lo + 1)
+    };
+    for p in 0..frame.plane_count() {
+        let stride = frame.stride(p);
+        let group = group_bytes(format, p);
+        for (i, out) in frame.plane_mut(p).iter_mut().enumerate() {
+            let (x, y) = (i % stride, i / stride);
+            let value = match kind {
+                _ if format.is_rgb() && x % 4 == 3 => 255,
+                Sharp::Noise => noise(x, y, p),
+                Sharp::Edges if (x / group / 3 + y / 5 + x % group + p).is_multiple_of(2) => lo,
+                Sharp::Edges => hi,
+                Sharp::NoiseColumns => noise(x, 0, p),
+                Sharp::NoiseRows => noise(x % group, y, p),
+            };
+            *out = value as u8;
+        }
+    }
+    frame
+}
+
+/// Converts `src` with a new [`CpuScaler`].
+fn convert_rust(src: &CpuFrame, w: u32, h: u32, fmt: PixelFormat, filter: ScaleFilter) -> CpuFrame {
+    let mut dst = CpuFrame::with_stride_alignment(w, h, fmt, 64).unwrap();
+    CpuScaler::new(ScalerConfig {
+        filter,
+        ..ScalerConfig::default()
+    })
+    .scale(&src.as_ref(), &mut dst.as_mut())
+    .unwrap();
+    dst
+}
+
+/// Converts `src` with `libswscale`.
+fn convert_sws(src: &CpuFrame, w: u32, h: u32, fmt: PixelFormat, flags: c_int) -> CpuFrame {
+    let mut dst = CpuFrame::with_stride_alignment(w, h, fmt, 64).unwrap();
+    SwsOracle::scale_frame(&src.as_ref(), &mut dst.as_mut(), flags).unwrap();
+    dst
+}
+
+/// Extends `src` to even dimensions by repeating its last column and row.
+///
+/// `libswscale` stretches the chroma of odd-sized 4:2:0 frames. Converting the padded frame and
+/// cropping the result gives a reference with the exact 2:1 alignment of `CpuScaler` instead.
+fn pad_to_even(src: &CpuFrame) -> CpuFrame {
+    let (w, h, fmt) = (src.width(), src.height(), src.format());
+    let (even_w, even_h) = (w.next_multiple_of(2), h.next_multiple_of(2));
+    let mut out = CpuFrame::with_stride_alignment(even_w, even_h, fmt, 64).unwrap();
+    let (src_layouts, count) = fmt.plane_layouts(w, h).unwrap();
+    let (out_layouts, _) = fmt.plane_layouts(even_w, even_h).unwrap();
+    for p in 0..count {
+        let (src_bytes, out_bytes) = (src_layouts[p].width_bytes, out_layouts[p].width_bytes);
+        let (src_stride, out_stride) = (src.stride(p), out.stride(p));
+        for y in 0..out_layouts[p].height {
+            let src_y = y.min(src_layouts[p].height - 1);
+            let row = &mut out.plane_mut(p)[y * out_stride..][..out_bytes];
+            row[..src_bytes].copy_from_slice(&src.plane(p)[src_y * src_stride..][..src_bytes]);
+            for x in src_bytes..out_bytes {
+                row[x] = row[x - group_bytes(fmt, p)];
+            }
+        }
+    }
+    out
+}
+
+/// Borrows the top-left `w x h` pixels of `frame`.
+fn crop(frame: &CpuFrame, w: u32, h: u32) -> CpuFrameRef<'_> {
+    let view = frame.as_ref();
+    CpuFrameRef::new(w, h, view.format(), view.planes(), view.strides()).unwrap()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assert_matches_sws(
     label: &str,
@@ -111,16 +228,35 @@ fn assert_matches_sws(
     scaler.scale(&src.as_ref(), &mut rust_dst.as_mut()).unwrap();
     SwsOracle::scale_frame(&src.as_ref(), &mut sws_dst.as_mut(), SWS_REFERENCE_FLAGS).unwrap();
 
-    let rust_ref = rust_dst.as_ref();
-    let sws_ref = sws_dst.as_ref();
-    for p in 0..rust_ref.plane_count() {
-        let a = active_plane_bytes(&rust_ref, p);
-        let b = active_plane_bytes(&sws_ref, p);
+    assert_frames_match(
+        label,
+        &rust_dst.as_ref(),
+        &sws_dst.as_ref(),
+        max_diff_limit,
+        min_psnr,
+    );
+}
+
+/// Asserts that every plane is within its `max_diff_limit` (the last one repeats) and `min_psnr`.
+fn assert_frames_match(
+    label: &str,
+    rust: &CpuFrameRef<'_>,
+    sws: &CpuFrameRef<'_>,
+    max_diff_limit: &[u8],
+    min_psnr: f64,
+) {
+    assert_eq!(rust.desc(), sws.desc(), "{label}: frame descriptors differ");
+    for p in 0..rust.plane_count() {
+        let a = active_plane_bytes(rust, p);
+        let b = active_plane_bytes(sws, p);
         let diff = max_abs_diff(&a, &b);
         let psnr = psnr_u8(&a, &b);
         let limit = max_diff_limit[p.min(max_diff_limit.len() - 1)];
         if diff > limit || psnr < min_psnr {
-            let (layouts, _) = dst_fmt.plane_layouts(dst_w, dst_h).unwrap();
+            let (layouts, _) = rust
+                .format()
+                .plane_layouts(rust.width(), rust.height())
+                .unwrap();
             let row_w = layouts[p].width_bytes;
             let (mut wx, mut wy, mut wa, mut wb) = (0usize, 0usize, 0u8, 0u8);
             let mut count_gt = 0usize;
@@ -367,6 +503,186 @@ fn mid_stream_resize_matches_sws() {
             assert!(
                 diff <= 2 && psnr >= 48.0,
                 "mid-stream {sf:?}->{df:?} {sw}x{sh}->{dw}x{dh} p{p}: diff={diff}, psnr={psnr:.2}"
+            );
+        }
+    }
+}
+
+fn is_420(format: PixelFormat) -> bool {
+    matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p)
+}
+
+#[test]
+fn same_size_sharp_content_matches_sws() {
+    for (w, h) in [(320u32, 180u32), (321, 180), (322, 181), (321, 181)] {
+        for (src_fmt, dst_fmt) in ALL_FORMATS
+            .into_iter()
+            .flat_map(|s| ALL_FORMATS.map(|d| (s, d)))
+        {
+            // YUYV has no odd widths. `yuv420_to_yuyv_matches_sws_per_axis` covers 4:2:0 -> YUYV.
+            let has_yuyv = src_fmt == PixelFormat::Yuyv || dst_fmt == PixelFormat::Yuyv;
+            if has_yuyv && !w.is_multiple_of(2) || is_420(src_fmt) && dst_fmt == PixelFormat::Yuyv {
+                continue;
+            }
+            for kind in [Sharp::Noise, Sharp::Edges] {
+                let src = make_sharp_frame(w, h, src_fmt, kind);
+                let rust = convert_rust(&src, w, h, dst_fmt, ScaleFilter::Bilinear);
+                let padded = pad_to_even(&src);
+                let sws = convert_sws(
+                    &padded,
+                    padded.width(),
+                    padded.height(),
+                    dst_fmt,
+                    SWS_BOX_REFERENCE_FLAGS,
+                );
+                assert_frames_match(
+                    &format!("{kind:?} {src_fmt:?}->{dst_fmt:?} {w}x{h}"),
+                    &rust.as_ref(),
+                    &crop(&sws, w, h),
+                    &[if dst_fmt.is_rgb() { 2 } else { 1 }],
+                    50.0,
+                );
+            }
+        }
+    }
+}
+
+/// `libswscale` only approximates the vertical chroma blend of same-size 4:2:0 -> YUYV, so this
+/// checks the horizontal axis directly and the vertical one through YUV444P.
+#[test]
+fn yuv420_to_yuyv_matches_sws_per_axis() {
+    for (w, h) in [(320u32, 180u32), (322, 180), (322, 182)] {
+        for src_fmt in [PixelFormat::Nv12, PixelFormat::Yuv420p] {
+            let src = make_sharp_frame(w, h, src_fmt, Sharp::NoiseColumns);
+            let rust = convert_rust(&src, w, h, PixelFormat::Yuyv, ScaleFilter::Bilinear);
+            let sws = convert_sws(&src, w, h, PixelFormat::Yuyv, SWS_REFERENCE_FLAGS);
+            assert_frames_match(
+                &format!("horizontal {src_fmt:?}->Yuyv {w}x{h}"),
+                &rust.as_ref(),
+                &sws.as_ref(),
+                &[0],
+                f64::INFINITY,
+            );
+
+            let src = make_sharp_frame(w, h, src_fmt, Sharp::NoiseRows);
+            let rust = convert_rust(&src, w, h, PixelFormat::Yuyv, ScaleFilter::Bilinear);
+            let sws_444 = convert_sws(&src, w, h, PixelFormat::Yuv444p, SWS_REFERENCE_FLAGS);
+            let mut sws = CpuFrame::with_stride_alignment(w, h, PixelFormat::Yuyv, 64).unwrap();
+            let stride = sws.stride(0);
+            for (i, out) in sws.plane_mut(0).iter_mut().enumerate() {
+                let (x, y) = (i % stride, i / stride);
+                if x < w as usize * 2 {
+                    let p = [0, 1, 0, 2][x % 4];
+                    *out = sws_444.plane(p)[y * sws_444.stride(p) + x / 2];
+                }
+            }
+            assert_frames_match(
+                &format!("vertical {src_fmt:?}->Yuyv {w}x{h}"),
+                &rust.as_ref(),
+                &sws.as_ref(),
+                &[0],
+                f64::INFINITY,
+            );
+        }
+    }
+}
+
+/// Borrows `frame` without its top 4 rows and left 4 columns.
+fn skip_top_left(frame: &CpuFrame) -> CpuFrameRef<'_> {
+    let view = frame.as_ref();
+    let (skipped, count) = view.format().plane_layouts(4, 4).unwrap();
+    let planes: Vec<&[u8]> = (0..count)
+        .map(|p| &view.plane(p)[skipped[p].height * view.stride(p) + skipped[p].width_bytes..])
+        .collect();
+    let (w, h) = (view.width() - 4, view.height() - 4);
+    CpuFrameRef::new(w, h, view.format(), &planes, view.strides()).unwrap()
+}
+
+#[test]
+fn scaled_sharp_content_matches_sws() {
+    for (sw, sh, dw, dh) in [(640u32, 360u32, 480u32, 270u32), (320, 180, 640, 360)] {
+        for (src_fmt, dst_fmt) in ALL_FORMATS
+            .into_iter()
+            .flat_map(|s| ALL_FORMATS.map(|d| (s, d)))
+        {
+            for kind in [Sharp::Noise, Sharp::Edges] {
+                let src = make_sharp_frame(sw, sh, src_fmt, kind);
+                let rust = convert_rust(&src, dw, dh, dst_fmt, ScaleFilter::Bilinear);
+                let sws = convert_sws(&src, dw, dh, dst_fmt, SWS_REFERENCE_FLAGS);
+                let label = format!("{kind:?} {src_fmt:?}->{dst_fmt:?} {sw}x{sh}->{dw}x{dh}");
+                // When downscaling, `libswscale` weights the top and left borders inexactly (over
+                // 5 levels off an exact filter, against 0.5 for `CpuScaler`).
+                assert_frames_match(&label, &rust.as_ref(), &sws.as_ref(), &[20], 50.0);
+                // Conversion to RGB scales chroma rounding differences by up to 2.1.
+                let yuv_to_rgb = !src_fmt.is_rgb() && dst_fmt.is_rgb();
+                assert_frames_match(
+                    &format!("{label} without top/left border"),
+                    &skip_top_left(&rust),
+                    &skip_top_left(&sws),
+                    &[if yuv_to_rgb { 4 } else { 2 }],
+                    50.0,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_bilinear_matches_sws() {
+    for kind in [Sharp::Noise, Sharp::Edges] {
+        for (src_fmt, dst_fmt) in ALL_FORMATS
+            .into_iter()
+            .flat_map(|s| ALL_FORMATS.map(|d| (s, d)))
+        {
+            // Upscaling uses the same two taps as the regular bilinear filter.
+            let src = make_sharp_frame(320, 180, src_fmt, kind);
+            let rust = convert_rust(&src, 640, 360, dst_fmt, ScaleFilter::FastBilinear);
+            let sws = convert_sws(&src, 640, 360, dst_fmt, SWS_REFERENCE_FLAGS);
+            assert_frames_match(
+                &format!("{kind:?} {src_fmt:?}->{dst_fmt:?} fast upscale"),
+                &rust.as_ref(),
+                &sws.as_ref(),
+                &[2],
+                50.0,
+            );
+        }
+        // Two centered taps at exactly 2:1 are a box average, if chroma is reduced 2:1 as well.
+        for (src_fmt, dst_fmt) in [
+            (PixelFormat::Bgra, PixelFormat::Bgra),
+            (PixelFormat::Bgra, PixelFormat::Rgba),
+            (PixelFormat::Bgra, PixelFormat::Yuv444p),
+            (PixelFormat::Yuyv, PixelFormat::Yuyv),
+            (PixelFormat::Yuv444p, PixelFormat::Yuv444p),
+            (PixelFormat::Yuv420p, PixelFormat::Yuv420p),
+            (PixelFormat::Yuv420p, PixelFormat::Nv12),
+            (PixelFormat::Nv12, PixelFormat::Nv12),
+        ] {
+            let src = make_sharp_frame(640, 360, src_fmt, kind);
+            let rust = convert_rust(&src, 320, 180, dst_fmt, ScaleFilter::FastBilinear);
+            let sws = convert_sws(&src, 320, 180, dst_fmt, SWS_BOX_REFERENCE_FLAGS);
+            assert_frames_match(
+                &format!("{kind:?} {src_fmt:?}->{dst_fmt:?} fast 2:1 downscale"),
+                &rust.as_ref(),
+                &sws.as_ref(),
+                &[1],
+                50.0,
+            );
+        }
+    }
+
+    // `SWS_FAST_BILINEAR` samples drift off center, so only smooth content is comparable.
+    for (sw, sh, dw, dh) in [(640u32, 360u32, 480u32, 270u32), (1366, 768, 320, 180)] {
+        for src_fmt in [PixelFormat::Bgra, PixelFormat::Nv12] {
+            let src = make_synthetic_frame(sw, sh, src_fmt, 64);
+            let rust = convert_rust(&src, dw, dh, PixelFormat::Nv12, ScaleFilter::FastBilinear);
+            let flags = raw::FFMPEG_RS_SWS_FAST_BILINEAR;
+            let sws = convert_sws(&src, dw, dh, PixelFormat::Nv12, flags);
+            assert_frames_match(
+                &format!("smooth {src_fmt:?}->Nv12 {sw}x{sh}->{dw}x{dh} fast"),
+                &rust.as_ref(),
+                &sws.as_ref(),
+                &[2],
+                45.0,
             );
         }
     }

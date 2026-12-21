@@ -106,6 +106,7 @@ fn main() {
         .allowlist_var("AV_NOPTS_VALUE")
         .allowlist_var("FFMPEG_RS_SWS_FAST_BILINEAR")
         .allowlist_var("FFMPEG_RS_SWS_BILINEAR")
+        .allowlist_var("FFMPEG_RS_SWS_AREA")
         .allowlist_var("FFMPEG_RS_SWS_ACCURATE_RND")
         .allowlist_var("FFMPEG_RS_SWS_FULL_CHR_H_INT")
         .allowlist_var("FFMPEG_RS_SWS_FULL_CHR_H_INP")

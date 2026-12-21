@@ -6,7 +6,12 @@ pub enum ScaleFilter {
     /// Bilinear tent filter with widened support when downscaling (matches `SWS_BILINEAR`).
     #[default]
     Bilinear,
-    /// Fixed 2-tap bilinear filter regardless of downscale ratio (faster, matches `SWS_FAST_BILINEAR`).
+    /// Fixed 2-tap bilinear filter regardless of downscale ratio (faster, but aliases when
+    /// downscaling).
+    ///
+    /// The counterpart of `SWS_FAST_BILINEAR`, but not pixel-identical to it: samples stay centered
+    /// as with [`Self::Bilinear`], whereas `libswscale` lets them drift to the right across the row
+    /// (by 0.5 source pixels at 4:3 and over 5 at 4:1).
     FastBilinear,
 }
 

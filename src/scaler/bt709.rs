@@ -432,8 +432,11 @@ pub(crate) fn upsample_chroma_2x_h(src_half: &[u8], dst_full: &mut [u8]) {
         }
         dst_full[c * 2 + 1] = ((cur * 3 + next + 2) >> 2) as u8;
     }
+    // The last column of an odd width is a left-hand sample like every other even column.
     if !w.is_multiple_of(2) {
-        dst_full[w - 1] = src_half[last_c];
+        let prev = u16::from(src_half[last_c - 1]);
+        let cur = u16::from(src_half[last_c]);
+        dst_full[w - 1] = ((prev + cur * 3 + 2) >> 2) as u8;
     }
 }
 
@@ -461,7 +464,16 @@ pub(crate) fn upsample_chroma_2x2_row(near: &[u8], far: &[u8], dst_full: &mut [u
         }
         dst_full[c * 2 + 1] = ((3 * cur + next + 8) >> 4) as u8;
     }
+    // The last column of an odd width is a left-hand sample like every other even column.
     if !w.is_multiple_of(2) {
-        dst_full[w - 1] = ((v(last_c) + 2) >> 2) as u8;
+        dst_full[w - 1] = ((v(last_c - 1) + 3 * v(last_c) + 8) >> 4) as u8;
+    }
+}
+
+/// Blends the nearest and second-nearest 4:2:0 chroma rows of a luma row with `[3/4, 1/4]` weights,
+/// keeping the horizontal resolution.
+pub(crate) fn upsample_chroma_2x_v(near: &[u8], far: &[u8], dst: &mut [u8]) {
+    for ((&n, &f), out) in near.iter().zip(far).zip(dst.iter_mut()) {
+        *out = ((3 * u16::from(n) + u16::from(f) + 2) >> 2) as u8;
     }
 }

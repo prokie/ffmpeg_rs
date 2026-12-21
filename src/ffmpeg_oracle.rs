@@ -26,6 +26,15 @@ pub const SWS_REFERENCE_FLAGS: c_int = raw::FFMPEG_RS_SWS_BILINEAR
     | raw::FFMPEG_RS_SWS_FULL_CHR_H_INT
     | raw::FFMPEG_RS_SWS_FULL_CHR_H_INP;
 
+/// Like [`SWS_REFERENCE_FLAGS`], but reduces resolution with an exact box average.
+///
+/// This is the reference for same-size chroma subsampling, which `CpuScaler` also box-averages.
+/// Upsampling is bilinear with both sets of flags.
+pub const SWS_BOX_REFERENCE_FLAGS: c_int = raw::FFMPEG_RS_SWS_AREA
+    | raw::FFMPEG_RS_SWS_ACCURATE_RND
+    | raw::FFMPEG_RS_SWS_FULL_CHR_H_INT
+    | raw::FFMPEG_RS_SWS_FULL_CHR_H_INP;
+
 /// Silences FFmpeg's C stderr logging once per process.
 pub fn silence_logs() {
     LOG_INIT.call_once(|| {

@@ -49,6 +49,9 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 ### Phase 1 — Color Conversion & Scaling (`libswscale` Replacement) (Done)
 - Implement limited-range BT.709 conversion and scaling between `BGRA`/`RGBA`/`YUYV`/`YUV420P`/`YUV444P` and `NV12` (SIMD CPU and/or `wgpu` compute shader).
 - Diff pixel-by-pixel against `libswscale` across even, odd-height, and downscaled sizes, and benchmark 1080p/1440p/4K ms/frame.
+- **Optional follow-up (if CPU scaling or CPU `NV12→RGB` is on the hot path):**
+  - Vectorize horizontal filtering (`scale_h_u8_to_u16_avx2`) and feed Y/U/V ring buffers from a single `rgb_row_to_yuv444` pass per source row to speed up CPU downscales (currently ~25 ms for 1440p→1080p and ~54 ms for 4K→1080p `BGRA→NV12` vs `libswscale` at ~7 ms and ~10 ms).
+  - Vectorize NV12 UV deinterleave and 2×2 chroma upsampling for `NV12→BGRA/RGBA` (currently ~5.1 ms at 1080p).
 
 ### Phase 2 — Bitstream & Codec Foundations
 - Define shared frame/packet types and error handling (add minimal dependencies only as needed).
