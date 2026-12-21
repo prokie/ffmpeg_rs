@@ -1,7 +1,10 @@
 //! Minimal FFmpeg bindings used by Linux integration tests as a reference oracle.
 
 use std::ffi::c_int;
+use std::ptr;
 use std::sync::Once;
+
+use crate::frame::{CpuFrameMut, CpuFrameRef, PixelFormat};
 
 /// Raw `bindgen`-generated bindings for system `libavcodec`, `libavutil`, and `libswscale`.
 #[allow(
@@ -16,6 +19,12 @@ pub mod raw {
 }
 
 static LOG_INIT: Once = Once::new();
+
+/// Reference `libswscale` flags for accurate limited-range BT.709 comparison.
+pub const SWS_REFERENCE_FLAGS: c_int = raw::FFMPEG_RS_SWS_BILINEAR
+    | raw::FFMPEG_RS_SWS_ACCURATE_RND
+    | raw::FFMPEG_RS_SWS_FULL_CHR_H_INT
+    | raw::FFMPEG_RS_SWS_FULL_CHR_H_INP;
 
 /// Silences FFmpeg's C stderr logging once per process.
 pub fn silence_logs() {
@@ -50,6 +59,183 @@ pub fn library_versions() -> LibraryVersions {
             avcodec: unpack_version(raw::avcodec_version()),
             avutil: unpack_version(raw::avutil_version()),
             swscale: unpack_version(raw::swscale_version()),
+        }
+    }
+}
+
+/// Converts a [`PixelFormat`] to FFmpeg's `AVPixelFormat`.
+pub fn to_av_pixel_format(format: PixelFormat) -> raw::AVPixelFormat {
+    match format {
+        PixelFormat::Bgra => raw::AVPixelFormat_AV_PIX_FMT_BGRA,
+        PixelFormat::Rgba => raw::AVPixelFormat_AV_PIX_FMT_RGBA,
+        PixelFormat::Yuyv => raw::AVPixelFormat_AV_PIX_FMT_YUYV422,
+        PixelFormat::Yuv420p => raw::AVPixelFormat_AV_PIX_FMT_YUV420P,
+        PixelFormat::Yuv444p => raw::AVPixelFormat_AV_PIX_FMT_YUV444P,
+        PixelFormat::Nv12 => raw::AVPixelFormat_AV_PIX_FMT_NV12,
+    }
+}
+
+/// Thin RAII wrapper around `SwsContext` configured for limited-range BT.709.
+pub struct SwsOracle {
+    ctx: *mut raw::SwsContext,
+    src_w: u32,
+    src_h: u32,
+    src_fmt: PixelFormat,
+    dst_w: u32,
+    dst_h: u32,
+    dst_fmt: PixelFormat,
+}
+
+impl SwsOracle {
+    /// Creates a new `SwsContext` configured for limited-range BT.709 conversion/scaling.
+    pub fn new(
+        src_w: u32,
+        src_h: u32,
+        src_fmt: PixelFormat,
+        dst_w: u32,
+        dst_h: u32,
+        dst_fmt: PixelFormat,
+        flags: c_int,
+    ) -> Result<Self, String> {
+        silence_logs();
+        // SAFETY: arguments are validated primitives and null pointers for optional filters.
+        let ctx = unsafe {
+            raw::sws_getContext(
+                src_w as c_int,
+                src_h as c_int,
+                to_av_pixel_format(src_fmt),
+                dst_w as c_int,
+                dst_h as c_int,
+                to_av_pixel_format(dst_fmt),
+                flags,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ctx.is_null() {
+            return Err(format!(
+                "sws_getContext failed for {src_w}x{src_h} {src_fmt:?} -> {dst_w}x{dst_h} {dst_fmt:?}"
+            ));
+        }
+
+        // SAFETY: `ctx` is non-null and `sws_getCoefficients` returns static coefficient tables.
+        let ret = unsafe {
+            let coeffs = raw::sws_getCoefficients(raw::SWS_CS_ITU709 as c_int);
+            raw::sws_setColorspaceDetails(
+                ctx,
+                coeffs,
+                0, // srcRange: limited
+                coeffs,
+                0,       // dstRange: limited
+                0,       // brightness
+                1 << 16, // contrast
+                1 << 16, // saturation
+            )
+        };
+        if ret < 0 && src_fmt.is_rgb() != dst_fmt.is_rgb() {
+            // SAFETY: `ctx` is owned and non-null.
+            unsafe {
+                raw::sws_freeContext(ctx);
+            }
+            return Err(format!(
+                "sws_setColorspaceDetails failed ({ret}) for {src_fmt:?} -> {dst_fmt:?}"
+            ));
+        }
+
+        Ok(Self {
+            ctx,
+            src_w,
+            src_h,
+            src_fmt,
+            dst_w,
+            dst_h,
+            dst_fmt,
+        })
+    }
+
+    /// Runs `sws_scale` on validated CPU frames matching the context configuration.
+    pub fn scale(
+        &mut self,
+        src: &CpuFrameRef<'_>,
+        dst: &mut CpuFrameMut<'_>,
+    ) -> Result<(), String> {
+        if src.width() != self.src_w
+            || src.height() != self.src_h
+            || src.format() != self.src_fmt
+            || dst.width() != self.dst_w
+            || dst.height() != self.dst_h
+            || dst.format() != self.dst_fmt
+        {
+            return Err("frame descriptor mismatch for SwsOracle".to_string());
+        }
+
+        let mut src_ptrs: [*const u8; 4] = [ptr::null(); 4];
+        let mut src_strides: [c_int; 4] = [0; 4];
+        for i in 0..src.plane_count() {
+            src_ptrs[i] = src.plane(i).as_ptr();
+            src_strides[i] = src.stride(i) as c_int;
+        }
+
+        let mut dst_ptrs: [*mut u8; 4] = [ptr::null_mut(); 4];
+        let mut dst_strides: [c_int; 4] = [0; 4];
+        for (i, slot) in dst_strides.iter_mut().enumerate().take(dst.plane_count()) {
+            *slot = dst.stride(i) as c_int;
+        }
+        let dst_planes = dst.planes_mut_split();
+        for (i, plane) in dst_planes.iter_mut().enumerate() {
+            dst_ptrs[i] = plane.as_mut_ptr();
+        }
+
+        // SAFETY: `self.ctx` is valid, and plane pointers/strides are validated by
+        // `CpuFrameRef` / `CpuFrameMut` for the exact configured dimensions and formats.
+        let out_h = unsafe {
+            raw::sws_scale(
+                self.ctx,
+                src_ptrs.as_ptr(),
+                src_strides.as_ptr(),
+                0,
+                self.src_h as c_int,
+                dst_ptrs.as_mut_ptr(),
+                dst_strides.as_mut_ptr(),
+            )
+        };
+        if out_h != self.dst_h as c_int {
+            return Err(format!(
+                "sws_scale returned height {out_h}, expected {}",
+                self.dst_h
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convenience helper creating a temporary `SwsOracle` and scaling one frame.
+    pub fn scale_frame(
+        src: &CpuFrameRef<'_>,
+        dst: &mut CpuFrameMut<'_>,
+        flags: c_int,
+    ) -> Result<(), String> {
+        let mut oracle = Self::new(
+            src.width(),
+            src.height(),
+            src.format(),
+            dst.width(),
+            dst.height(),
+            dst.format(),
+            flags,
+        )?;
+        oracle.scale(src, dst)
+    }
+}
+
+impl Drop for SwsOracle {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `self.ctx` was created by `sws_getContext` and is freed exactly once here.
+            unsafe {
+                raw::sws_freeContext(self.ctx);
+            }
+            self.ctx = ptr::null_mut();
         }
     }
 }

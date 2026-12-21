@@ -14,3 +14,7 @@
 
 /* Portable across FFmpeg <= 7 (#define) and FFmpeg >= 8 (enum SwsFlags). */
 static const int FFMPEG_RS_SWS_FAST_BILINEAR = SWS_FAST_BILINEAR;
+static const int FFMPEG_RS_SWS_BILINEAR = SWS_BILINEAR;
+static const int FFMPEG_RS_SWS_ACCURATE_RND = SWS_ACCURATE_RND;
+static const int FFMPEG_RS_SWS_FULL_CHR_H_INT = SWS_FULL_CHR_H_INT;
+static const int FFMPEG_RS_SWS_FULL_CHR_H_INP = SWS_FULL_CHR_H_INP;

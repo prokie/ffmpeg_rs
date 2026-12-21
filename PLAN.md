@@ -46,7 +46,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 ### Phase 0 — Scaffold & FFmpeg Oracle (Done)
 - Minimal crate with empty `[dependencies]`, `ffmpeg-oracle` feature, `build.rs` + `wrapper.h` (FFmpeg 6.1–8.x compatible via `pkg-config` + `bindgen`), and `tests/ffmpeg_compare.rs` smoke tests.
 
-### Phase 1 — Color Conversion & Scaling (`libswscale` Replacement)
+### Phase 1 — Color Conversion & Scaling (`libswscale` Replacement) (Done)
 - Implement limited-range BT.709 conversion and scaling between `BGRA`/`RGBA`/`YUYV`/`YUV420P`/`YUV444P` and `NV12` (SIMD CPU and/or `wgpu` compute shader).
 - Diff pixel-by-pixel against `libswscale` across even, odd-height, and downscaled sizes, and benchmark 1080p/1440p/4K ms/frame.
 
