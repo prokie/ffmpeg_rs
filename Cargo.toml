@@ -1,0 +1,21 @@
+[package]
+name = "ffmpeg_rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[features]
+default = []
+# Links system FFmpeg (libavcodec, libavutil, libswscale) on Linux as a test reference oracle.
+ffmpeg-oracle = []
+
+[dependencies]
+
+[dev-dependencies]
+# Enables the FFmpeg comparison oracle automatically for `cargo test`, while `cargo build`
+# stays pure Rust with no FFmpeg linkage.
+ffmpeg_rs = { path = ".", features = ["ffmpeg-oracle"] }
+
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+pkg-config = "0.3.34"

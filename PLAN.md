@@ -1,0 +1,68 @@
+# ffmpeg_rs — Architecture & Implementation Plan
+
+## Goal & Scope
+
+Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust library for real-time, low-latency screen sharing and webcam video:
+
+- **In scope:**
+  - Limited-range BT.709 color conversion and scaling (`libswscale` replacement).
+  - Hardware-accelerated H.264, HEVC, and AV1 encoding and decoding (Linux + Windows), including zero-copy GPU surface paths where supported.
+  - Runtime hardware capability probing and minimal software fallbacks.
+- **Out of scope:**
+  - Container muxing/demuxing (`libavformat`).
+  - General filtergraphs (`libavfilter`).
+  - Audio codecs.
+  - Writing software H.264, HEVC, or AV1 codecs from scratch.
+
+## Core Design
+
+- **Zero FFmpeg in normal builds:** `cargo build` stays pure Rust with no FFmpeg headers or linkage. `cargo test` automatically enables the `ffmpeg-oracle` feature on Linux via self `[dev-dependencies]` so every module can be tested and benchmarked directly against system `libavcodec`, `libavutil`, and `libswscale`.
+- **Trait boundaries:** Expose stable, codec-agnostic traits (`VideoScaler`, `VideoEncoder`, `VideoDecoder`) supporting:
+  - CPU pixel formats: `BGRA`, `RGBA`, `YUYV`, `YUV420P`, `YUV444P`, and `NV12`.
+  - GPU surfaces: DMA-BUF (Linux), D3D11 textures (Windows), and Vulkan images.
+  - Low-latency defaults: 0 B-frames, fast keyframe (PLI) insertion, dynamic bitrate/dimension updates, and bounded output buffering (0-frame stall on static screens).
+
+## Differential Verification & Benchmark Harness
+
+- **Cross-decode interoperability:**
+  - Rust encoder → FFmpeg decoder (validates SPS/PPS/VPS/OBU headers, timestamps, IDR flags, and cropping metadata).
+  - FFmpeg encoder → Rust decoder (validates bitstream parsing, DPB/reference management, and output NV12 planes).
+- **Metrics:**
+  - Color conversion/scaling: per-byte `max_abs_diff` (target `±1–2` LSB) and PSNR against `libswscale`.
+  - Codecs: PSNR / SSIM and bitrate accuracy vs FFmpeg on synthetic, desktop-text (1440p IDE/terminal), and high-motion golden clips.
+  - Performance & stability: per-stage latency (`convert`, `upload`, `encode`, `decode`) and 10,000-frame RSS/VRAM leak checks.
+- **Required edge cases:**
+  - Non-16/64-aligned sizes (`1920x1080`, `1366x768`, `320x180`).
+  - Mid-stream resolution changes (window resize) and dynamic bitrate changes.
+  - Forced IDR keyframes (PLI) and static-screen 0-frame buffering delay.
+  - Malformed, truncated, and oversized packets (strict dimension/pixel limits).
+- **Hardware test matrix:**
+  - Bring up each phase on the local GPU + FFmpeg oracle first.
+  - Harden across three vendor families: **AMD** (strictest padding/surface quirks, e.g. 64-px AV1 height rounding and NV12 array limits), **NVIDIA** (NVENC/NVDEC and proprietary Linux driver behavior), and **Intel** (`iHD` VA-API, QuickSync, Arc AV1).
+  - Keep one older GPU without AV1 / Vulkan Video to verify capability probing and fallback paths.
+
+## Phased Roadmap
+
+### Phase 0 — Scaffold & FFmpeg Oracle (Done)
+- Minimal crate with empty `[dependencies]`, `ffmpeg-oracle` feature, `build.rs` + `wrapper.h` (FFmpeg 6.1–8.x compatible via `pkg-config` + `bindgen`), and `tests/ffmpeg_compare.rs` smoke tests.
+
+### Phase 1 — Color Conversion & Scaling (`libswscale` Replacement)
+- Implement limited-range BT.709 conversion and scaling between `BGRA`/`RGBA`/`YUYV`/`YUV420P`/`YUV444P` and `NV12` (SIMD CPU and/or `wgpu` compute shader).
+- Diff pixel-by-pixel against `libswscale` across even, odd-height, and downscaled sizes, and benchmark 1080p/1440p/4K ms/frame.
+
+### Phase 2 — Bitstream & Codec Foundations
+- Define shared frame/packet types and error handling (add minimal dependencies only as needed).
+- Implement Annex-B / OBU parsers, header writers, and DPB / reference-picture management in strict order: **H.264 → HEVC → AV1**.
+- Verify generated headers against FFmpeg streams and `trace_headers`.
+
+### Phase 3 — Linux Hardware Backend
+- Build VA-API (directly or via `cros-codecs`) and/or Vulkan Video (`ash` / `vk-video`).
+- Bring-up order: H.264 decode → H.264 encode → HEVC → AV1, plus DMA-BUF zero-copy import/export and runtime capability probing.
+
+### Phase 4 — Windows Hardware Backend
+- Build Media Foundation (MFT) + D3D11 zero-copy (`IMFDXGIDeviceManager`) and/or Vulkan Video covering NVIDIA, AMD, and Intel GPUs.
+
+### Phase 5 — Software Fallbacks & Entmoot Integration
+- Integrate existing software fallbacks (`rav1d` for AV1 decode, `openh264` for H.264 fallback).
+- Run end-to-end quality, latency, and soak benchmarks against `entmoot-video`.
+- Plug into `entmoot-video`'s `VideoEncoder` / `VideoDecoder` traits and gate FFmpeg off by default.
