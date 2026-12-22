@@ -98,7 +98,9 @@ pub fn encode_frames(
     options: &EncoderOptions<'_>,
     frames: &[CpuFrame],
 ) -> Option<Vec<EncodedPacket>> {
-    let is_hardware = options.name.ends_with("_vaapi");
+    let is_hardware = ["_vaapi", "_amf", "_mf"]
+        .iter()
+        .any(|suffix| options.name.ends_with(suffix));
     let _guard = is_hardware.then(lock_hardware);
     let (encoder, log) = capture_log(|| OracleEncoder::new(options));
     let mut encoder = match encoder {

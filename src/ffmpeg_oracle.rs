@@ -1,4 +1,4 @@
-//! Minimal FFmpeg bindings used by Linux integration tests as a reference oracle.
+//! Minimal FFmpeg bindings used by Linux and Windows integration tests as a reference oracle.
 
 use std::ffi::c_int;
 use std::ptr;
@@ -18,10 +18,16 @@ pub mod raw {
 }
 
 mod codec;
+#[cfg(target_os = "windows")]
+mod d3d11;
+#[cfg(target_os = "linux")]
 mod dma_buf;
 mod trace;
 
 pub use codec::{EncoderOptions, OracleDecoder, OracleEncoder, picture_numbers};
+#[cfg(target_os = "windows")]
+pub use d3d11::{export_texture, read_texture};
+#[cfg(target_os = "linux")]
 pub use dma_buf::{export_dma_buf, read_dma_buf};
 pub(crate) use trace::record_element;
 pub use trace::{SyntaxElement, capture_log, record_syntax, silence_logs, trace_headers};

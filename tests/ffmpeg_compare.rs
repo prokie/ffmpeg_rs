@@ -1,4 +1,7 @@
-#![cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+#![cfg(all(
+    feature = "ffmpeg-oracle",
+    any(target_os = "linux", target_os = "windows")
+))]
 
 use std::ffi::c_int;
 

@@ -12,6 +12,7 @@ use super::ffi::*;
 use super::surface::{Surface, integer_attribute};
 use crate::codec::Codec;
 use crate::error::{Error, Result};
+use crate::hardware::Capability;
 
 /// Calls a libva function with a display as first argument, and checks its status.
 macro_rules! va {
@@ -55,17 +56,6 @@ impl fmt::Debug for Display {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Display").field(&self.0.driver).finish()
     }
-}
-
-/// A codec that the hardware can encode or decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capability {
-    /// The codec.
-    pub codec: Codec,
-    /// Width of the largest supported picture.
-    pub max_width: u32,
-    /// Height of the largest supported picture.
-    pub max_height: u32,
 }
 
 impl Display {

@@ -259,9 +259,15 @@ impl<'a> BitReader<'a> {
 
     /// Reports an element that started at bit `start` to the oracle tests.
     fn record(&self, name: &'static str, start: usize, value: i64) {
-        #[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+        #[cfg(all(
+            feature = "ffmpeg-oracle",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         crate::ffmpeg_oracle::record_element(name, start, self.position - start, value);
-        #[cfg(not(all(feature = "ffmpeg-oracle", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "ffmpeg-oracle",
+            any(target_os = "linux", target_os = "windows")
+        )))]
         let _ = (name, start, value);
     }
 }

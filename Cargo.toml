@@ -6,7 +6,7 @@ rust-version = "1.100.1"
 
 [features]
 default = []
-# Links system FFmpeg (libavcodec, libavutil, libswscale) on Linux as a test reference oracle.
+# Links system FFmpeg (libavcodec, libavutil, libswscale) on Linux and Windows as a test reference oracle.
 ffmpeg-oracle = []
 
 [dependencies]

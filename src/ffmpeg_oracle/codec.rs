@@ -340,23 +340,38 @@ impl OracleDecoder {
     }
 }
 
-/// Creates a pool of pictures in GPU memory.
+/// Creates a pool of VA-API pictures in GPU memory.
 pub(super) fn vaapi_surfaces(
+    format: PixelFormat,
+    size: (u32, u32),
+    count: c_int,
+) -> Result<Handle<raw::AVBufferRef>, String> {
+    hardware_frames(
+        raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
+        raw::AVPixelFormat_AV_PIX_FMT_VAAPI,
+        format,
+        size,
+        count,
+        |_| {},
+    )
+}
+
+/// Creates a pool of pictures in GPU memory on a new device. `configure` can change settings that
+/// depend on the type of the device.
+pub(super) fn hardware_frames(
+    device_type: raw::AVHWDeviceType,
+    hardware_format: raw::AVPixelFormat,
     format: PixelFormat,
     (width, height): (u32, u32),
     count: c_int,
+    configure: impl FnOnce(&mut raw::AVHWFramesContext),
 ) -> Result<Handle<raw::AVBufferRef>, String> {
     // SAFETY: the device and frame contexts are created and initialized as
     // `libavutil/hwcontext.h` requires. The frame context keeps its own device reference.
     unsafe {
         let mut device = ptr::null_mut();
-        let result = raw::av_hwdevice_ctx_create(
-            &mut device,
-            raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
-            ptr::null(),
-            ptr::null_mut(),
-            0,
-        );
+        let result =
+            raw::av_hwdevice_ctx_create(&mut device, device_type, ptr::null(), ptr::null_mut(), 0);
         check("av_hwdevice_ctx_create", result)?;
         let device = Handle::new(device, raw::av_buffer_unref)?;
         let surfaces = Handle::new(
@@ -364,11 +379,12 @@ pub(super) fn vaapi_surfaces(
             raw::av_buffer_unref,
         )?;
         let frames = &mut *(*surfaces.ptr()).data.cast::<raw::AVHWFramesContext>();
-        frames.format = raw::AVPixelFormat_AV_PIX_FMT_VAAPI;
+        frames.format = hardware_format;
         frames.sw_format = to_av_pixel_format(format);
         frames.width = width as c_int;
         frames.height = height as c_int;
         frames.initial_pool_size = count;
+        configure(frames);
         check(
             "av_hwframe_ctx_init",
             raw::av_hwframe_ctx_init(surfaces.ptr()),

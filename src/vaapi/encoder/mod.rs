@@ -1,71 +1,21 @@
 //! Hardware encoders.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::converter::Converter;
 use super::display::{Buffer, Config, Context, Display, profiles};
 use super::dma_buf::DmaBuf;
 use super::ffi::*;
 use super::surface::{Image, NV12, Surface};
-use crate::bitstream::check_even_dimensions;
 use crate::codec::{Codec, EncodedPacket, VideoEncoder};
 use crate::error::{Error, Result};
-use crate::frame::{CpuFrameMut, CpuFrameRef, PixelFormat};
-use crate::scaler::{CpuScaler, ScalerConfig, VideoScaler};
+use crate::frame::CpuFrameRef;
+use crate::hardware::{BUFFER_DURATION, EncoderConfig, StageTimes, convert};
+use crate::scaler::{CpuScaler, ScalerConfig};
 
 mod av1;
 mod h264;
 mod hevc;
-
-/// Picture order counts have 32 bits, so there has to be a keyframe at some point. This takes three
-/// days at 60 frames per second.
-const MAX_KEYFRAME_INTERVAL: u32 = 1 << 24;
-
-/// How much of the video receivers have to buffer because pictures have different sizes, in
-/// milliseconds. Larger values allow larger pictures, which take longer to transmit. AMD's encoders
-/// miss the bitrate by up to 50 % for values between 150 and 500.
-const BUFFER_DURATION: u32 = 100;
-
-/// Settings of an [`Encoder`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncoderConfig {
-    /// The codec of the packets.
-    pub codec: Codec,
-    /// Width of the video in pixels. It must be even.
-    pub width: u32,
-    /// Height of the video in pixels. It must be even.
-    pub height: u32,
-    /// Expected number of frames per second. The encoder uses it to distribute the bitrate.
-    pub frame_rate: u32,
-    /// Number of bits per second.
-    pub bitrate: u32,
-    /// Maximum number of frames from one keyframe to the next, or `None` to encode keyframes only
-    /// when they are needed. Keyframes are much larger than other frames.
-    pub keyframe_interval: Option<u32>,
-}
-
-impl EncoderConfig {
-    /// Returns the number of bits that receivers have to buffer.
-    fn buffer_size(&self) -> u32 {
-        self.bitrate.div_ceil(1000 / BUFFER_DURATION)
-    }
-
-    /// Returns a value for drivers, some of which only support 16 bits.
-    fn keyframe_interval_hint(&self) -> u32 {
-        self.keyframe_interval.map_or(0xffff, |n| n.min(0xffff))
-    }
-}
-
-/// How long the steps of encoding one frame took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StageTimes {
-    /// Color conversion and scaling.
-    pub convert: Duration,
-    /// Copying the frame to the GPU.
-    pub upload: Duration,
-    /// Encoding, including all work that the GPU had not finished before.
-    pub encode: Duration,
-}
 
 /// A hardware encoder for 8-bit 4:2:0 BT.709 video at a constant bitrate.
 ///
@@ -147,12 +97,7 @@ impl Encoder {
             Some(session) => session,
             none => none.insert(Session::new(&self.display, &self.config)?),
         };
-        let interval = self.config.keyframe_interval.unwrap_or(u32::MAX);
-        let index = self
-            .position
-            .map(|position| position + 1)
-            .filter(|&index| index < interval.min(MAX_KEYFRAME_INTERVAL))
-            .unwrap_or(0);
+        let index = self.config.next_index(self.position);
 
         self.times = StageTimes::default();
         let result = prepare(session, &mut self.scaler, &mut self.times).and_then(|import| {
@@ -229,36 +174,6 @@ struct Import {
     surface: Surface,
     /// Whether the picture can be encoded without converting it.
     is_suitable: bool,
-}
-
-/// Converts `frame` to NV12 with the given size. The planes can be larger, in which case the pixels
-/// at the edges are repeated.
-fn convert(
-    scaler: &mut CpuScaler,
-    frame: &CpuFrameRef<'_>,
-    (width, height): (u32, u32),
-    planes: [(&mut [u8], usize); 2],
-) -> Result<()> {
-    let [(y, y_stride), (uv, uv_stride)] = planes;
-    let mut target = CpuFrameMut::from_nv12(width, height, y, y_stride, uv, uv_stride)?;
-    scaler.scale(frame, &mut target)?;
-
-    let (layouts, _) = PixelFormat::Nv12.plane_layouts(width, height)?;
-    for (i, (plane, stride)) in [(y, y_stride), (uv, uv_stride)].into_iter().enumerate() {
-        let (width, height) = (layouts[i].width_bytes, layouts[i].height);
-        let sample_size = i + 1;
-        for row in plane.chunks_exact_mut(stride).take(height) {
-            let (visible, padding) = row.split_at_mut(width);
-            for sample in padding.chunks_exact_mut(sample_size) {
-                sample.copy_from_slice(&visible[width - sample_size..]);
-            }
-        }
-        let (visible, padding) = plane.split_at_mut(height * stride);
-        for row in padding.chunks_exact_mut(stride) {
-            row.copy_from_slice(&visible[(height - 1) * stride..]);
-        }
-    }
-    Ok(())
 }
 
 /// A hardware encoder for pictures of one size.
@@ -394,17 +309,7 @@ impl Job<'_> {
 
 impl Session {
     fn new(display: &Display, config: &EncoderConfig) -> Result<Self> {
-        check_even_dimensions(config.width, config.height)?;
-        if config.bitrate == 0 {
-            return Err(Error::InvalidSetting("the bitrate is zero"));
-        }
-        // Drivers use the upper 16 bits for a denominator.
-        if config.frame_rate == 0 || config.frame_rate > 0xffff {
-            return Err(Error::InvalidSetting("the frame rate is not supported"));
-        }
-        if config.keyframe_interval == Some(0) {
-            return Err(Error::InvalidSetting("the keyframe interval is zero"));
-        }
+        config.check()?;
 
         let not_available = Error::NotAvailable("the GPU cannot encode this codec");
         let (profile, entrypoint) = profiles(config.codec)
@@ -536,33 +441,5 @@ impl Session {
         }
         self.reconstructed.swap(0, 1);
         self.codec.finish(packet)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::CpuFrame;
-
-    #[test]
-    fn edges_are_repeated() {
-        let mut frame = CpuFrame::new(4, 2, PixelFormat::Nv12).unwrap();
-        for (x, sample) in frame.plane_mut(0).iter_mut().enumerate() {
-            *sample = x as u8;
-        }
-        let stride = frame.stride(1);
-        frame.plane_mut(1)[..stride][..4].copy_from_slice(&[50, 60, 70, 80]);
-        let (mut y, mut uv) = (vec![0; 8 * 4], vec![0; 8 * 2]);
-        let mut scaler = CpuScaler::new(ScalerConfig::default());
-        let planes = [(&mut *y, 8), (&mut *uv, 8)];
-        convert(&mut scaler, &frame.as_ref(), (4, 2), planes).unwrap();
-
-        let row = |y: usize| -> Vec<u8> {
-            let start = (y * frame.stride(0)) as u8;
-            let last = start + 3;
-            vec![start, start + 1, start + 2, last, last, last, last, last]
-        };
-        assert_eq!(y, [row(0), row(1), row(1), row(1)].concat());
-        assert_eq!(uv, [[50, 60, 70, 80, 70, 80, 70, 80]; 2].concat());
     }
 }

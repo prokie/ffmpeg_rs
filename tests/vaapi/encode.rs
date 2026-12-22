@@ -1,14 +1,14 @@
 //! Encoder tests. Encoders can make different decisions, so the results only have to be similar.
 
-use ffmpeg_rs::ffmpeg_oracle::{EncoderOptions, OracleDecoder, capture_log, trace_headers};
-use ffmpeg_rs::vaapi::{Decoder, DecoderConfig, Display, Encoder, EncoderConfig};
+use ffmpeg_rs::ffmpeg_oracle::{OracleDecoder, capture_log, trace_headers};
 use ffmpeg_rs::{
     Codec, CpuFrame, CpuScaler, DecodedFrame, EncodedPacket, Error, PixelFormat, ScalerConfig,
     VideoDecoder, VideoEncoder, VideoScaler,
 };
 
-use crate::common::{DEFAULTS, Random, clip, encode_frames, lock_hardware, time_and_size};
-use crate::{lock_hardware_for_decoding, nv12_planes, open};
+use crate::backend::{Decoder, DecoderConfig, Display, Encoder, EncoderConfig};
+use crate::common::{DEFAULTS, Random, clip, lock_hardware, time_and_size};
+use crate::{MAX_BITRATE_RATIO, encode_with_ffmpeg, lock_hardware_for_decoding, nv12_planes, open};
 
 const CODECS: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
 
@@ -61,7 +61,6 @@ pub fn decode_all(display: &Display, codec: Codec, packets: &[EncodedPacket]) ->
         codec,
         low_delay: false,
     };
-    let mut decoder = Decoder::new(display, config).unwrap();
     let mut frames = Vec::new();
     let ((), log) = capture_log(|| {
         for packet in packets {
@@ -73,6 +72,7 @@ pub fn decode_all(display: &Display, codec: Codec, packets: &[EncodedPacket]) ->
     assert_eq!(frames.len(), packets.len());
 
     let _guard = lock_hardware_for_decoding();
+    let mut decoder = Decoder::new(display, config).unwrap();
     for (i, (packet, expected)) in packets.iter().zip(&mut frames).enumerate() {
         let actual = decoder.decode(&packet.data, packet.pts_us).unwrap();
         assert_eq!(actual.len(), 1, "packet {i} is not output immediately");
@@ -84,7 +84,7 @@ pub fn decode_all(display: &Display, codec: Codec, packets: &[EncodedPacket]) ->
         assert_eq!(expected.pts_us, packet.pts_us);
         assert!(
             nv12_planes(&actual[0].frame) == nv12_planes(&expected.frame),
-            "decoders have different results for packet {i}"
+            "{codec:?}: decoders have different results for packet {i}"
         );
     }
     frames
@@ -260,27 +260,6 @@ fn assert_similar_to_ffmpeg(display: &Display, config: EncoderConfig, frames: &[
         height,
         ..
     } = config;
-    // The same rate control as in our encoder.
-    let bitrate = config.bitrate.to_string();
-    let buffer_size = (config.bitrate / 10).to_string();
-    let occupancy = (config.bitrate / 40 * 3).to_string();
-    let options = EncoderOptions {
-        name: match codec {
-            Codec::H264 => "h264_vaapi",
-            Codec::Hevc => "hevc_vaapi",
-            Codec::Av1 => "av1_vaapi",
-        },
-        width,
-        height,
-        format: PixelFormat::Nv12,
-        private: &[
-            ("rc_mode", "CBR"),
-            ("b", &bitrate),
-            ("bufsize", &buffer_size),
-            ("rc_init_occupancy", &occupancy),
-        ],
-        ..DEFAULTS
-    };
     let mut encoder = Encoder::new(display, config).unwrap();
     let packets = encode_all(&mut encoder, frames, 0);
     for (i, packet) in packets.iter().enumerate() {
@@ -290,7 +269,7 @@ fn assert_similar_to_ffmpeg(display: &Display, config: EncoderConfig, frames: &[
     assert_eq!(time_and_size(&decoded[0]).1, (width, height));
     let ours = psnr(frames, &decoded);
 
-    let ffmpeg = encode_frames(&options, frames).unwrap();
+    let ffmpeg = encode_with_ffmpeg(&config, frames);
     let mut decoder = OracleDecoder::new(codec).unwrap();
     let mut decoded = decoder.decode_all(&ffmpeg).unwrap();
     for frame in &mut decoded {
@@ -418,7 +397,7 @@ fn bitrate_is_accurate() {
                 .collect();
             let ratio = bitrate_of(&packets) / f64::from(bitrate);
             eprintln!("{:?}: {ratio:.3} times the target {bitrate}", config.codec);
-            assert!((0.8..1.15).contains(&ratio), "{ratio}");
+            assert!(ratio > 0.8 && ratio < MAX_BITRATE_RATIO, "{ratio}");
             assert!(!packets.iter().any(|packet| packet.is_keyframe));
         }
     });

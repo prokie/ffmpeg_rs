@@ -5,11 +5,12 @@ use std::sync::Arc;
 use super::{CodecDecoder, DecodedSurface, Job, Session, raster_order};
 use crate::bitstream::h264::{
     Dpb, Parser, PicOrderCnt, PredWeightTable, Reference, ReferenceKind, ResolvedScalingLists,
-    Slice, SliceHeader, Sps, Unit,
+    Slice, SliceHeader, Unit,
 };
 use crate::bitstream::nal_units;
 use crate::codec::Codec;
 use crate::error::{Error, Result};
+use crate::hardware::check_h264;
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::SurfaceFrame;
@@ -39,7 +40,7 @@ impl Decoder {
 
     fn begin_picture(&mut self, slice: &Slice, output: &mut Vec<DecodedSurface>) -> Result<Job> {
         let sps = &*slice.sps;
-        check_supported(sps)?;
+        check_h264(sps)?;
         if slice.header.first_mb_in_slice != 0 {
             // The start of the picture was lost.
             return Err(Error::MissingReference);
@@ -169,19 +170,6 @@ impl CodecDecoder for Decoder {
     fn flush(&mut self, output: &mut Vec<DecodedSurface>) {
         self.dpb.flush(output);
     }
-}
-
-fn check_supported(sps: &Sps) -> Result<()> {
-    if sps.chroma_format_idc != 1 {
-        return Err(Error::Unsupported("H.264 chroma formats except 4:2:0"));
-    }
-    if sps.bit_depth_luma_minus8 != 0 || sps.bit_depth_chroma_minus8 != 0 {
-        return Err(Error::Unsupported("H.264 with more than 8 bits per sample"));
-    }
-    if sps.qpprime_y_zero_transform_bypass_flag {
-        return Err(Error::Unsupported("lossless H.264"));
-    }
-    Ok(())
 }
 
 /// Returns a picture that only has a position in the output order.

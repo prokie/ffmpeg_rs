@@ -174,6 +174,18 @@ impl<T: Clone> Dpb<T> {
         self.frames.iter().filter_map(Self::as_reference)
     }
 
+    /// Returns the references of the current picture as the sets `RefPicSetStCurrBefore`,
+    /// `RefPicSetStCurrAfter`, and `RefPicSetLtCurr`.
+    pub fn reference_sets(&self) -> [Vec<Reference<'_, T>>; 3] {
+        let sets = self.current.as_ref().map(|current| &current.references);
+        std::array::from_fn(|i| {
+            let frames = sets.into_iter().flat_map(|sets| &sets[i]);
+            frames
+                .filter_map(|&frame| Self::as_reference(&self.frames[frame]))
+                .collect()
+        })
+    }
+
     /// Returns reference picture lists 0 and 1 of a slice of the current picture.
     pub fn ref_pic_lists(&self, slice: &Slice) -> Result<[Vec<Reference<'_, T>>; 2]> {
         let current = self.current.as_ref().ok_or(Error::MissingReference)?;

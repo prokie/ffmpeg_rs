@@ -16,7 +16,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 
 ## Core Design
 
-- **Zero FFmpeg in normal builds:** `cargo build` stays pure Rust with no FFmpeg headers or linkage. `cargo test` automatically enables the `ffmpeg-oracle` feature on Linux via self `[dev-dependencies]` so every module can be tested and benchmarked directly against system `libavcodec`, `libavutil`, and `libswscale`.
+- **Zero FFmpeg in normal builds:** `cargo build` stays pure Rust with no FFmpeg headers or linkage. `cargo test` automatically enables the `ffmpeg-oracle` feature on Linux and Windows via self `[dev-dependencies]` so every module can be tested and benchmarked directly against system `libavcodec`, `libavutil`, and `libswscale`.
 - **Trait boundaries:** Expose stable, codec-agnostic traits (`VideoScaler`, `VideoEncoder`, `VideoDecoder`) supporting:
   - CPU pixel formats: `BGRA`, `RGBA`, `YUYV`, `YUV420P`, `YUV444P`, and `NV12`.
   - GPU surfaces: DMA-BUF (Linux), D3D11 textures (Windows), and Vulkan images.
@@ -80,8 +80,29 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - NVIDIA's driver has no VA-API encoder, so NVIDIA GPUs on Linux need a Vulkan Video backend.
 - **FFmpeg bug:** its software HEVC decoder deblocks chroma differently from the specification with 16x16 CTUs, so the test with that size turns deblocking off.
 
-### Phase 4 — Windows Hardware Backend
-- Build Media Foundation (MFT) + D3D11 zero-copy (`IMFDXGIDeviceManager`) and/or Vulkan Video covering NVIDIA, AMD, and Intel GPUs.
+### Phase 4 — Windows Hardware Backend (Done for AMD)
+- Port `ffmpeg_oracle` to Windows, including `trace_headers`.
+- Build Media Foundation and D3D11 directly, without wrapper crates.
+- Bring-up order: H.264 decode → H.264 encode → HEVC → AV1 → D3D11 texture sharing.
+- **Decisions:**
+  - Decoders use D3D11VA with our own parsers and DPBs, like the VA-API ones, because Media Foundation needs Store extensions to decode HEVC and AV1. Encoders are the asynchronous Media Foundation transforms of the GPU drivers, the only encoding API that all vendors support.
+  - `d3d11::ffi` is written by hand and loads the DLLs at runtime, because Windows N editions have no Media Foundation.
+  - `src/hardware.rs` contains the settings and checks that both backends share, and `tests/d3d11` runs the decoder and encoder tests of `tests/vaapi`.
+  - Settings have to be sent before the media types, otherwise AMD's encoders double the bitrate. Starting them without valid types crashes the driver.
+  - AMD's encoders pad H.264 and HEVC to the constant bitrate, which is removed. A minimum QP of 12 stops them from refining static pictures forever.
+  - AMD's AV1 transform only starts with multiples of 64x16 pixels and 1920x1080. Other sizes are padded, and the real size is patched into the frame headers as render size, as with VA-API. FFmpeg's `av1_mf` fails for them.
+  - Decoded pictures are copied on the GPU before they are shared with other devices, because drivers don't have to support sharing decoder textures. On the same device, they are used directly.
+  - The video processor converts textures. With smooth pictures, it differs from `CpuScaler` by at most 3 levels in luma. Chroma samples are for the left pixel of each pair (the default of H.264 and HEVC), while `CpuScaler` averages both.
+- **Open:**
+  - Only tested on an AMD Radeon 760M with driver 32.0.32031. NVIDIA and Intel GPUs were never used, nor was a system with several GPUs.
+  - The smallest size for encoders is 128x128 on AMD.
+  - AMD's video processor shifts scaled pictures by up to half a pixel, because it doesn't align pixel centers, and enlarges them with a sharper filter. No setting changes that. A shader would be exact on all GPUs.
+  - Textures with a keyed mutex, sRGB formats, and HDR are rejected.
+- **Bugs in AMD's driver** (FFmpeg shows the first and the last one as well, the second one was not tried with it):
+  - Decoders for different codecs in one process disturb each other if one of them is for AV1: all later pictures of a decoder can be missing without an error or status report. Encoders and other processes are not affected. Tests therefore never use decoders for different codecs at the same time.
+  - Releasing an AV1 decoder can have the same effect on other AV1 decoders, also on those that are created later. The cause is unknown. Locks, flushing, and waiting for the GPU don't help, so AV1 decoders are never released on AMD, but reused for videos of the same size (`src/d3d11/decoder/pool.rs`). Each one keeps up to 37 MB (720p), 49 MB (1080p), or 74 MB (4K) of GPU memory until the process ends.
+  - Each H.264 and HEVC encoder leaves three handles open.
+- **Inaccurate bitrate:** AMD's HEVC encoder exceeds 500 kbit/s by up to 15 % with all settings, so tests allow 25 % (`MAX_BITRATE_RATIO`).
 
 ### Phase 5 — Software Fallbacks & Entmoot Integration
 - Integrate existing software fallbacks (`rav1d` for AV1 decode, `openh264` for H.264 fallback).

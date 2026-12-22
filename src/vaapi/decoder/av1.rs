@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use super::{CodecDecoder, DecodedSurface, Job, Session};
-use crate::bitstream::CropRect;
 use crate::bitstream::av1::{
     Dpb, FilmGrainParams, Frame, FrameHeader, GlobalMotion, Parser, SegmentationParams,
     SequenceHeader, TileGroup, Unit, obus,
 };
 use crate::codec::Codec;
 use crate::error::{Error, Result};
+use crate::hardware::{av1_crop, av1_picture_size, check_av1};
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::{PooledSurface, SurfaceFrame};
@@ -53,8 +53,8 @@ impl Decoder {
     fn begin_picture(&mut self, frame: Arc<Frame>, output: &mut Vec<Picture>) -> Result<()> {
         self.current = None;
         let Frame { header, sequence } = &*frame;
-        check_supported(sequence)?;
-        let size = surface_size(sequence);
+        check_av1(sequence)?;
+        let size = av1_picture_size(sequence);
         if self
             .session
             .as_ref()
@@ -119,7 +119,7 @@ impl Decoder {
         }
         let Job { target, buffers } = current.job;
         session.context.render(&target, &buffers)?;
-        let crop = crop(&current.frame.header, target.size());
+        let crop = av1_crop(&current.frame.header, target.size());
         let picture = Picture {
             reconstruction: target,
             display: SurfaceFrame::new(current.display, crop),
@@ -172,46 +172,6 @@ impl CodecDecoder for Decoder {
         self.parser.forget_references();
         self.dpb = Dpb::new();
         self.current = None;
-    }
-}
-
-fn check_supported(sequence: &SequenceHeader) -> Result<()> {
-    let color = &sequence.color_config;
-    if color.mono_chrome || !color.subsampling_x || !color.subsampling_y {
-        return Err(Error::Unsupported("AV1 chroma formats except 4:2:0"));
-    }
-    if color.bit_depth() != 8 {
-        return Err(Error::Unsupported("AV1 with more than 8 bits per sample"));
-    }
-    Ok(())
-}
-
-/// Returns the size of surfaces that all frames of a sequence fit into.
-fn surface_size(sequence: &SequenceHeader) -> (u32, u32) {
-    let (width, height) = sequence.max_size();
-    (width.next_multiple_of(8), height.next_multiple_of(8))
-}
-
-/// Returns the part of a surface to remove, so that the visible picture is left.
-///
-/// Encoders that can only code multiples of a block size pad the picture, and store its real size
-/// as render size. If the difference is larger, the render size is meant for scaling.
-fn crop(header: &FrameHeader, surface: (u32, u32)) -> CropRect {
-    /// Size of a superblock.
-    const MAX_PADDING: u32 = 64;
-    let size = &header.size;
-    let frame = (size.upscaled_width, size.frame_height);
-    let render = (size.render_width, size.render_height);
-    let is_padded = |frame: u32, render: u32| render <= frame && frame - render < MAX_PADDING;
-    let visible = if is_padded(frame.0, render.0) && is_padded(frame.1, render.1) {
-        render
-    } else {
-        frame
-    };
-    CropRect {
-        right: surface.0.saturating_sub(visible.0),
-        bottom: surface.1.saturating_sub(visible.1),
-        ..CropRect::default()
     }
 }
 
@@ -454,34 +414,5 @@ fn copy_points(points: &[[u8; 2]], values: &mut [u8], scalings: &mut [u8]) {
 fn copy_coefficients(plus_128: &[u8], out: &mut [i8]) {
     for (out, &value) in out.iter_mut().zip(plus_128) {
         *out = value.wrapping_sub(128).cast_signed();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bitstream::av1::FrameSize;
-
-    #[test]
-    fn padding_is_cropped() {
-        let visible = |frame: (u32, u32), render: (u32, u32)| {
-            let header = FrameHeader {
-                size: FrameSize {
-                    upscaled_width: frame.0,
-                    frame_height: frame.1,
-                    render_width: render.0,
-                    render_height: render.1,
-                    ..FrameSize::default()
-                },
-                ..FrameHeader::default()
-            };
-            let surface = (1920, 1088);
-            crop(&header, surface).apply(surface)
-        };
-        assert_eq!(visible((1920, 1088), (1920, 1080)), (1920, 1080));
-        assert_eq!(visible((1920, 1088), (1920, 1088)), (1920, 1088));
-        // Smaller frames that are supposed to be scaled.
-        assert_eq!(visible((960, 540), (1920, 1080)), (960, 540));
-        assert_eq!(visible((1920, 1080), (960, 540)), (1920, 1080));
     }
 }

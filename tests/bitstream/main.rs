@@ -1,5 +1,8 @@
 //! Compares header parsing, header writing, and reference picture management with FFmpeg.
-#![cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+#![cfg(all(
+    feature = "ffmpeg-oracle",
+    any(target_os = "linux", target_os = "windows")
+))]
 
 mod av1;
 mod av1_generated;

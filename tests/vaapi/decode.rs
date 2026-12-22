@@ -2,9 +2,9 @@
 
 use ffmpeg_rs::bitstream::{h264, hevc};
 use ffmpeg_rs::ffmpeg_oracle::{EncoderOptions, OracleDecoder};
-use ffmpeg_rs::vaapi::{Decoder, DecoderConfig, Display};
 use ffmpeg_rs::{Codec, DecodedFrame, EncodedPacket, Error, PixelFormat, VideoDecoder};
 
+use crate::backend::{Decoder, DecoderConfig, Display};
 use crate::common::{DEFAULTS, Random, Stream, encode, encode_streams, join, time_and_size};
 use crate::{lock_hardware_for_decoding, nv12_planes, open};
 
@@ -64,8 +64,8 @@ fn assert_decodes_like_ffmpeg(codec: Codec, frames: usize, configs: &[EncoderOpt
                 let actual = decode_all(&mut decoder(display, codec), packets);
                 assert_same_frames(name, &actual, &expected.unwrap());
                 assert_eq!(actual.len(), packets.len(), "{name}");
-                // FFmpeg's AV1 encoder for AMD pads the picture without saying so in the stream.
-                if !name.contains("av1_vaapi") {
+                // FFmpeg's AV1 encoders for AMD pad the picture without saying so in the stream.
+                if !name.contains("av1_vaapi") && !name.contains("av1_amf") {
                     assert_eq!(time_and_size(&actual[0]), (0, *size), "{name}");
                 }
             });
@@ -131,6 +131,13 @@ fn h264_matches_ffmpeg() {
                 height: 768,
                 ..DEFAULTS
             },
+            EncoderOptions {
+                name: "h264_amf",
+                format: PixelFormat::Nv12,
+                width: 1366,
+                height: 768,
+                ..DEFAULTS
+            },
         ],
     );
 }
@@ -153,7 +160,10 @@ fn hevc_scaling_lists() -> String {
     }
     let path = concat!(env!("CARGO_TARGET_TMPDIR"), "/scaling_lists.txt");
     std::fs::write(path, text).unwrap();
-    path.into()
+    // Colons and backslashes, which absolute paths on Windows contain, have a special meaning in the
+    // parameters. Tests run in the directory of the package.
+    let relative = path.strip_prefix(env!("CARGO_MANIFEST_DIR"));
+    relative.map_or(path, |path| &path[1..]).replace('\\', "/")
 }
 
 #[test]
@@ -225,6 +235,13 @@ fn hevc_matches_ffmpeg() {
             },
             EncoderOptions {
                 name: "hevc_vaapi",
+                format: PixelFormat::Nv12,
+                width: 1366,
+                height: 768,
+                ..DEFAULTS
+            },
+            EncoderOptions {
+                name: "hevc_amf",
                 format: PixelFormat::Nv12,
                 width: 1366,
                 height: 768,
@@ -327,6 +344,13 @@ fn av1_matches_ffmpeg() {
                 width: 1920,
                 height: 1080,
                 private: &[("tiles", "2x2")],
+                ..DEFAULTS
+            },
+            EncoderOptions {
+                name: "av1_amf",
+                format: PixelFormat::Nv12,
+                width: 1920,
+                height: 1080,
                 ..DEFAULTS
             },
         ],

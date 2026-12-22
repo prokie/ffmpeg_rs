@@ -8,30 +8,18 @@ mod common;
 mod decode;
 mod dma_buf;
 mod encode;
+mod hardware;
 
+use common::{DEFAULTS, encode_frames};
+use ffmpeg_rs::ffmpeg_oracle::EncoderOptions;
+/// The hardware API under test. `tests/d3d11` runs some of these tests with another one.
+use ffmpeg_rs::vaapi as backend;
+use ffmpeg_rs::{Codec, CpuFrame, EncodedPacket, PixelFormat};
+use hardware::{nv12_planes, open};
 use std::fs::File;
 
-use ffmpeg_rs::vaapi::{Capability, Display};
-use ffmpeg_rs::{Codec, CpuFrame, PixelFormat};
-
-/// Opens the GPU, or returns `None` if it can't do what the test needs.
-fn open(codec: Codec, capabilities: fn(&Display) -> Vec<Capability>) -> Option<Display> {
-    let display = match Display::open() {
-        Ok(display) => display,
-        Err(error) => {
-            eprintln!("skipped: {error}");
-            return None;
-        }
-    };
-    let is_supported = capabilities(&display).iter().any(|c| c.codec == codec);
-    if !is_supported {
-        eprintln!(
-            "skipped: {codec:?} is not supported by {}",
-            display.driver()
-        );
-    }
-    is_supported.then_some(display)
-}
+/// How far encoders may exceed the target bitrate.
+const MAX_BITRATE_RATIO: f64 = 1.15;
 
 /// Like [`common::lock_hardware`], but allows other tests to use the hardware for decoding.
 fn lock_hardware_for_decoding() -> File {
@@ -40,23 +28,27 @@ fn lock_hardware_for_decoding() -> File {
     file
 }
 
-/// Returns the visible samples of an 8-bit 4:2:0 frame in the layout of NV12.
-fn nv12_planes(frame: &CpuFrame) -> [Vec<u8>; 2] {
-    let size = (frame.width(), frame.height());
-    let (layouts, _) = frame.format().plane_layouts(size.0, size.1).unwrap();
-    let plane = |p: usize| -> Vec<u8> {
-        let rows = frame.plane(p).chunks(frame.stride(p));
-        let rows = rows.take(layouts[p].height);
-        rows.flat_map(|row| &row[..layouts[p].width_bytes])
-            .copied()
-            .collect()
+/// Encodes frames with FFmpeg on the same hardware, with the same rate control as in our encoder.
+fn encode_with_ffmpeg(config: &backend::EncoderConfig, frames: &[CpuFrame]) -> Vec<EncodedPacket> {
+    let bitrate = config.bitrate.to_string();
+    let buffer_size = (config.bitrate / 10).to_string();
+    let occupancy = (config.bitrate / 40 * 3).to_string();
+    let options = EncoderOptions {
+        name: match config.codec {
+            Codec::H264 => "h264_vaapi",
+            Codec::Hevc => "hevc_vaapi",
+            Codec::Av1 => "av1_vaapi",
+        },
+        width: config.width,
+        height: config.height,
+        format: PixelFormat::Nv12,
+        private: &[
+            ("rc_mode", "CBR"),
+            ("b", &bitrate),
+            ("bufsize", &buffer_size),
+            ("rc_init_occupancy", &occupancy),
+        ],
+        ..DEFAULTS
     };
-    match frame.format() {
-        PixelFormat::Nv12 => [plane(0), plane(1)],
-        PixelFormat::Yuv420p => {
-            let uv = plane(1).into_iter().zip(plane(2));
-            [plane(0), uv.flat_map(<[u8; 2]>::from).collect()]
-        }
-        format => panic!("{format:?} is not 4:2:0"),
-    }
+    encode_frames(&options, frames).unwrap()
 }

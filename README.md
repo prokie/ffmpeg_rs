@@ -1,10 +1,11 @@
 # ffmpeg_rs
 
-Focused pure-Rust replacement for the FFmpeg parts `entmoot-video` needs: limited-range BT.709 color conversion/scaling and hardware H.264/HEVC/AV1 codecs (Linux with VA-API so far). See [PLAN.md](PLAN.md) for the roadmap.
+Focused pure-Rust replacement for the FFmpeg parts `entmoot-video` needs: limited-range BT.709 color conversion/scaling and hardware H.264/HEVC/AV1 codecs (VA-API on Linux, Direct3D 11 and Media Foundation on Windows). See [PLAN.md](PLAN.md) for the roadmap.
 
 ## Hardware Encoding & Decoding
 
 ```rust
+// On Windows: use ffmpeg_rs::d3d11::{Decoder, DecoderConfig, Device as Display, Encoder, EncoderConfig};
 use ffmpeg_rs::vaapi::{Decoder, DecoderConfig, Display, Encoder, EncoderConfig};
 use ffmpeg_rs::{Codec, CpuFrame, PixelFormat, VideoDecoder, VideoEncoder};
 
@@ -36,7 +37,10 @@ fn main() -> ffmpeg_rs::Result<()> {
 }
 ```
 
-`Encoder::encode_dma_buf` and `SurfaceFrame::export_dma_buf` share pictures with other APIs without copying them to the CPU.
+Pictures are shared with other APIs without copying them to the CPU:
+
+- Linux: `Encoder::encode_dma_buf` and `SurfaceFrame::export_dma_buf`.
+- Windows: `Encoder::encode_texture` and `TextureFrame::copy_to` with a `SharedTexture`, which wraps an `ID3D11Texture2D` or an NT handle from another device, API, or process. `Device::from_raw` uses an existing `ID3D11Device`.
 
 ## Build & Test
 
@@ -44,21 +48,27 @@ fn main() -> ffmpeg_rs::Result<()> {
 # Pure-Rust library build (no FFmpeg headers or linkage)
 cargo build
 
-# Run unit tests + Linux FFmpeg differential tests (requires FFmpeg 6.1+ dev libs)
+# Run unit tests + FFmpeg differential tests (requires FFmpeg 6.1+ dev libs)
 cargo test
 
 # Encode and decode 10,000 frames per codec and check the memory usage
-cargo test --test vaapi_memory -- --ignored
+cargo test --test vaapi_memory -- --ignored # Linux
+cargo test --test d3d11_memory -- --ignored # Windows
 ```
+
+On Linux, `pkg-config` finds FFmpeg. On Windows, the tests need two variables:
+
+- `FFMPEG_DIR`: a shared FFmpeg build with `include`, `lib`, and `bin` directories, such as `ffmpeg-n8.1-latest-win64-gpl-shared` from [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases). Its `bin` directory doesn't have to be on the `PATH`.
+- `LIBCLANG_PATH`: the directory of `libclang.dll`, which LLVM installs.
 
 ## Benchmark
 
 ```sh
-# Compares CpuScaler against libswscale on Linux (ffmpeg-oracle is enabled via dev-dependencies)
+# Compares CpuScaler against libswscale (ffmpeg-oracle is enabled via dev-dependencies)
 cargo run --release --example bench_scaler
 
 # Latency of hardware encoding and decoding
-cargo run --release --example bench_vaapi
+cargo run --release --example bench_hardware
 ```
 
 Explicitly passing `--features ffmpeg-oracle` does the same:

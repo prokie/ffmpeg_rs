@@ -8,15 +8,18 @@ Be concise.
 - `src/codec.rs` — packet and frame types shared by all codecs.
 - `src/bitstream/{h264,hevc,av1}/` — header parsers/writers and DPBs. `syntax.rs` defines the `Syntax` trait: each header has one function that both parses and writes it.
 - `src/vaapi/` — hardware encoding/decoding on Linux: `ffi.rs` (hand-written libva bindings), `display.rs`, `surface.rs`, `dma_buf.rs`, `converter.rs` (GPU color conversion), and one file per codec in `encoder/` and `decoder/`.
-- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for Linux system FFmpeg (`#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs` shares GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
+- `src/d3d11/` — hardware encoding/decoding on Windows: `ffi.rs` (hand-written Direct3D 11, DXVA, and Media Foundation bindings), `device.rs`, `texture.rs`, `shared.rs` (texture sharing), `converter.rs` (GPU color conversion), `decoder/` (D3D11VA, one file per codec), and `encoder/` (Media Foundation transforms).
+- `src/hardware.rs` — settings, capabilities, and stream checks shared by `vaapi` and `d3d11`.
+- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for FFmpeg on Linux and Windows (feature `ffmpeg-oracle`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs` and `ffmpeg_oracle/d3d11.rs` share GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
 - `tests/ffmpeg_compare.rs` — differential comparison tests and pixel/PSNR helpers.
-- `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode VA-API streams only through `common::encode`, which keeps hardware encoders from running at the same time.
+- `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode with hardware only through `common::encode`, which keeps hardware encoders from running at the same time.
 - `tests/vaapi/` — hardware encoder, decoder, and DMA-BUF tests. They are skipped without a suitable GPU. Broken streams can hang the video engine, so send only a few to the hardware.
-- `tests/vaapi_memory.rs` — 10,000-frame leak check, which only runs on request.
-- `build.rs` & `wrapper.h` — generates allowlisted `bindgen` bindings only when `ffmpeg-oracle` is enabled on Linux.
+- `tests/d3d11/` — the decoder and encoder tests of `tests/vaapi/` with the Direct3D 11 types, and texture sharing tests. Decoders for different codecs must not exist at the same time, because AMD's driver mixes them up. `src/d3d11/decoder/pool.rs` never releases AV1 decoders on AMD for a similar reason.
+- `tests/vaapi_memory.rs` & `tests/d3d11_memory.rs` — 10,000-frame leak checks, which only run on request.
+- `build.rs` & `wrapper.h` — generates allowlisted `bindgen` bindings only when `ffmpeg-oracle` is enabled. FFmpeg is found with `pkg-config`, or in `FFMPEG_DIR`, which Windows requires together with `LIBCLANG_PATH`.
 
 ## Architecture rules
-- Normal builds (`cargo build`) must never link FFmpeg or require FFmpeg headers. FFmpeg is strictly a Linux test/benchmark oracle behind the `ffmpeg-oracle` feature (auto-enabled by `[dev-dependencies]` during `cargo test`).
+- Normal builds (`cargo build`) must never link FFmpeg or require FFmpeg headers. FFmpeg is strictly a test/benchmark oracle behind the `ffmpeg-oracle` feature (auto-enabled by `[dev-dependencies]` during `cargo test`).
 - Keep `[dependencies]` minimal: never leave unused crates in `Cargo.toml` (Rust 1.100+ warns on `cargo::unused_dependencies`), and avoid C/C++ codec dependencies except explicitly planned software fallbacks (`PLAN.md`).
 - Every `unsafe` block must have a `// SAFETY:` comment stating the upheld invariants. Isolate FFI inside thin RAII wrappers.
 - Never rely on `ffmpeg` or `ffprobe` CLI binaries in tests; call `libavcodec`/`libavutil`/`libswscale` directly through `ffmpeg_oracle`.
@@ -30,12 +33,12 @@ Every new converter, bitstream parser, encoder, or decoder must include tests co
 
 ## Verification & Quality Checks
 - **Build:** `cargo build` (must succeed with zero warnings and zero FFmpeg linkage)
-- **Tests:** `cargo test` (automatically runs Linux FFmpeg oracle comparison tests)
-- **Leaks (after changes to `src/vaapi`):** `cargo test --test vaapi_memory -- --ignored` (takes a minute)
+- **Tests:** `cargo test` (automatically runs FFmpeg oracle comparison tests)
+- **Leaks (after changes to `src/vaapi` or `src/d3d11`):** `cargo test --test vaapi_memory -- --ignored` or `cargo test --test d3d11_memory -- --ignored` (takes a few minutes)
 - **Clippy:** `cargo clippy --all-targets -- -D warnings`
 - **Format:** `cargo fmt --all` / `cargo fmt --check`
 - **Docs:** `cargo doc --no-deps` (no warnings; keep rustdoc on public items and non-obvious code)
-- **Platform code:** Windows-only code (`cfg(target_os = "windows")`) is not compiled on Linux; state when it is unverified.
+- **Platform code:** code for the other platform is not compiled. `cargo check --lib --target x86_64-unknown-linux-gnu` checks the Linux library on Windows, but not its tests. State what is unverified.
 
 ## Commit messages & Logging
 - Imperative, capitalized, no trailing period, ≤72 chars, one change per commit.

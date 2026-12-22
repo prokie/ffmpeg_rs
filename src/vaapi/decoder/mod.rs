@@ -7,20 +7,11 @@ use super::ffi::*;
 use super::surface::{PooledSurface, SurfaceFrame, SurfacePool};
 use crate::codec::{Codec, DecodedFrame, VideoDecoder};
 use crate::error::{Error, Result};
+use crate::hardware::DecoderConfig;
 
 mod av1;
 mod h264;
 mod hevc;
-
-/// Settings of a [`Decoder`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecoderConfig {
-    /// The codec of the packets.
-    pub codec: Codec,
-    /// Output every picture as soon as it is decoded. This avoids delays for streams that have no
-    /// B-frames but don't say so. Streams with B-frames are output in the wrong order.
-    pub low_delay: bool,
-}
 
 /// A decoded picture in GPU memory.
 #[derive(Debug, Clone)]

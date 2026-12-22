@@ -15,6 +15,8 @@ mod scaling;
 mod slice;
 
 pub use dpb::{Dpb, Reference, ReferenceUse};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use params::fill_tile_sizes;
 pub use params::{
     BitstreamRestriction, ChromaQpOffsetList, CpbEntry, DeblockingFilterControl, Hrd, HrdCommon,
     HrdSubLayer, HrdSubPic, LongTermRefPic, Pcm, Pps, PpsRangeExtension, Profile, ProfileTierLevel,

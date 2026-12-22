@@ -1542,3 +1542,40 @@ fn pps_range_extension<S: Syntax>(
         6,
     )
 }
+
+/// Sets the sizes of tile columns or rows, which split `total` coding tree blocks. All sizes except
+/// the last are in `explicit`, or the tiles have about the same size.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn fill_tile_sizes(
+    target: &mut [u16],
+    explicit: Option<&[u16]>,
+    count_minus1: u8,
+    total: u32,
+) {
+    let count = u32::from(count_minus1) + 1;
+    let mut start = 0;
+    for (i, target) in (0..count).zip(target) {
+        let explicit = explicit.and_then(|sizes| sizes.get(i as usize));
+        let end = match explicit {
+            Some(&size_minus1) => start + u32::from(size_minus1) + 1,
+            // Equations 6-3 and 6-4.
+            None => (i + 1) * total / count,
+        };
+        *target = end.saturating_sub(start + 1) as u16;
+        start = end;
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_sizes_add_up() {
+        let mut sizes = [0; 19];
+        fill_tile_sizes(&mut sizes, None, 3, 30);
+        assert_eq!(sizes[..5], [6, 7, 6, 7, 0]);
+        fill_tile_sizes(&mut sizes, Some(&[0, 9]), 2, 30);
+        assert_eq!(sizes[..3], [0, 9, 18]);
+    }
+}

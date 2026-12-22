@@ -43,7 +43,10 @@ fn bench_rust(case: &BenchCase, src: &CpuFrame, dst: &mut CpuFrame) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0 / case.iters as f64
 }
 
-#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+#[cfg(all(
+    feature = "ffmpeg-oracle",
+    any(target_os = "linux", target_os = "windows")
+))]
 fn bench_sws(case: &BenchCase, src: &CpuFrame, dst: &mut CpuFrame) -> f64 {
     use ffmpeg_rs::ffmpeg_oracle::{SWS_REFERENCE_FLAGS, SwsOracle};
     let mut oracle = SwsOracle::new(
@@ -191,7 +194,10 @@ fn main() {
         },
     ];
 
-    #[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+    #[cfg(all(
+        feature = "ffmpeg-oracle",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     {
         println!(
             "{:<26} {:>10} {:>10} {:>9}",
@@ -199,7 +205,10 @@ fn main() {
         );
         println!("{}", "-".repeat(58));
     }
-    #[cfg(not(all(feature = "ffmpeg-oracle", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "ffmpeg-oracle",
+        any(target_os = "linux", target_os = "windows")
+    )))]
     {
         println!("{:<26} {:>10}", "Case", "Rust (ms)");
         println!("{}", "-".repeat(38));
@@ -211,7 +220,10 @@ fn main() {
         fill_pattern(&mut src);
         let rust_ms = bench_rust(case, &src, &mut dst);
 
-        #[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]
+        #[cfg(all(
+            feature = "ffmpeg-oracle",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         {
             let sws_ms = bench_sws(case, &src, &mut dst);
             println!(
@@ -222,7 +234,10 @@ fn main() {
                 sws_ms / rust_ms
             );
         }
-        #[cfg(not(all(feature = "ffmpeg-oracle", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "ffmpeg-oracle",
+            any(target_os = "linux", target_os = "windows")
+        )))]
         {
             println!("{:<26} {:>10.3}", case.label, rust_ms);
         }

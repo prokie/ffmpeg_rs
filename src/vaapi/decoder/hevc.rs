@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use super::{CodecDecoder, DecodedSurface, Job, Session, raster_order};
 use crate::bitstream::hevc::{
-    Dpb, Parser, Pps, PredWeightTable, Reference, ReferenceUse, ResolvedScalingLists, Slice,
-    SliceHeader, Sps, Unit,
+    Dpb, Parser, PredWeightTable, Reference, ReferenceUse, ResolvedScalingLists, Slice,
+    SliceHeader, Sps, Unit, fill_tile_sizes,
 };
 use crate::bitstream::nal_units;
 use crate::codec::Codec;
 use crate::error::{Error, Result};
+use crate::hardware::check_hevc;
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::SurfaceFrame;
@@ -50,7 +51,7 @@ impl Decoder {
         output: &mut Vec<DecodedSurface>,
     ) -> Result<Option<Picture<'a>>> {
         let sps = &*slice.sps;
-        check_supported(sps, &slice.pps)?;
+        check_hevc(sps, &slice.pps)?;
         let Some(poc) = self.dpb.begin_picture(slice, output)? else {
             return Ok(None);
         };
@@ -170,25 +171,6 @@ impl CodecDecoder for Decoder {
     fn flush(&mut self, output: &mut Vec<DecodedSurface>) {
         self.dpb.flush(output);
     }
-}
-
-fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
-    if sps.chroma_format_idc != 1 {
-        return Err(Error::Unsupported("HEVC chroma formats except 4:2:0"));
-    }
-    if sps.bit_depth_luma_minus8 != 0 || sps.bit_depth_chroma_minus8 != 0 {
-        return Err(Error::Unsupported("HEVC with more than 8 bits per sample"));
-    }
-    // Streams may contain the extensions without using them.
-    let has_extension = sps.range_extension.unwrap_or_default() != Default::default()
-        || pps
-            .range_extension
-            .as_ref()
-            .is_some_and(|e| *e != Default::default());
-    if has_extension {
-        return Err(Error::Unsupported("HEVC range extensions"));
-    }
-    Ok(())
 }
 
 fn va_reference(reference: &Reference<'_, DecodedSurface>) -> VAPictureHEVC {
@@ -327,23 +309,6 @@ fn picture_parameters(slice: &Slice) -> VAPictureParameterBufferHEVC {
     parameters
 }
 
-/// Sets the sizes of tile columns or rows, which split `total` coding tree blocks. All sizes except
-/// the last are in `explicit`, or the tiles have about the same size.
-fn fill_tile_sizes(target: &mut [u16], explicit: Option<&[u16]>, count_minus1: u8, total: u32) {
-    let count = u32::from(count_minus1) + 1;
-    let mut start = 0;
-    for (i, target) in (0..count).zip(target) {
-        let explicit = explicit.and_then(|sizes| sizes.get(i as usize));
-        let end = match explicit {
-            Some(&size_minus1) => start + u32::from(size_minus1) + 1,
-            // Equations 6-3 and 6-4.
-            None => (i + 1) * total / count,
-        };
-        *target = end.saturating_sub(start + 1) as u16;
-        start = end;
-    }
-}
-
 fn matrices(lists: &ResolvedScalingLists) -> VAIQMatrixBufferHEVC {
     fn reorder<const N: usize>(list: [u8; N]) -> [u8; N] {
         raster_order(&list, |_| true)
@@ -433,15 +398,6 @@ fn weights(table: &PredWeightTable, list: usize) -> HevcWeights {
 mod tests {
     use super::*;
     use crate::bitstream::hevc::{ChromaWeight, PredWeight};
-
-    #[test]
-    fn tile_sizes_add_up() {
-        let mut sizes = [0; 19];
-        fill_tile_sizes(&mut sizes, None, 3, 30);
-        assert_eq!(sizes[..5], [6, 7, 6, 7, 0]);
-        fill_tile_sizes(&mut sizes, Some(&[0, 9]), 2, 30);
-        assert_eq!(sizes[..3], [0, 9, 18]);
-    }
 
     #[test]
     fn chroma_offsets_are_derived() {

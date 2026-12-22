@@ -50,10 +50,15 @@ pub(crate) fn record_element(name: &'static str, position: usize, len: usize, va
 
 /// Keeps FFmpeg from logging to stderr. Only [`capture_log`] sees its messages from now on.
 pub fn silence_logs() {
+    /// The type of a `va_list` parameter. On x86_64 Linux, `va_list` is an array, which is passed
+    /// as a pointer. Other architectures of Linux need a different type.
+    #[cfg(target_os = "linux")]
+    type VaList = *mut raw::__va_list_tag;
+    /// On Windows, `va_list` is a pointer on all architectures.
+    #[cfg(target_os = "windows")]
+    type VaList = raw::va_list;
+
     /// Appends one message to the log of the calling thread.
-    ///
-    /// The type of `args` is that of a `va_list` parameter on x86_64. Other architectures need a
-    /// different one.
     ///
     /// # Safety
     ///
@@ -62,7 +67,7 @@ pub fn silence_logs() {
         context: *mut c_void,
         level: c_int,
         format: *const c_char,
-        args: *mut raw::__va_list_tag,
+        args: VaList,
     ) {
         LOG.with_borrow_mut(|log| {
             let Some(log) = log else { return };
