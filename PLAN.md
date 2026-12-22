@@ -67,9 +67,18 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - After `Error::MissingReference`, request a keyframe. H.264 and HEVC detect lost packets. AV1 mostly can't, unless the stream has frame ids, so the transport has to report losses.
   - `PackedFrameHeader::positions` tells AV1 hardware encoders which header fields to patch.
 
-### Phase 3 — Linux Hardware Backend
-- Build VA-API (directly or via `cros-codecs`) and/or Vulkan Video (`ash` / `vk-video`).
+### Phase 3 — Linux Hardware Backend (Done for AMD)
+- Build VA-API directly, without crates such as `cros-codecs` or `vk-video`.
 - Bring-up order: H.264 decode → H.264 encode → HEVC → AV1, plus DMA-BUF zero-copy import/export and runtime capability probing.
+- **Decisions:**
+  - `vaapi::ffi` is written by hand and loads libva with `dlopen`, so builds need no headers, and programs start on systems without libva.
+  - Encoders use a constant bitrate, one reference frame, and a 100 ms rate control buffer. AMD's encoders miss the bitrate by up to 50 % with buffers between 150 and 500 ms.
+  - RGB DMA-BUFs are converted by the GPU, which differed from `CpuScaler` by at most 1 level on AMD. NV12 ones are encoded without a copy if they have the size of the video and enough padding.
+  - AV1 has no cropping, and AMD only codes multiples of 64x16 pixels. The real size is sent as render size, which our decoder applies. FFmpeg ignores it and shows the padding, and other players may do the same.
+- **Open:**
+  - Only tested on an AMD Radeon 780M with Mesa 26.2. Code for other drivers (B-slices on Intel hardware without P-slices, AV1 header offsets, HEVC defaults for old drivers) never ran.
+  - NVIDIA's driver has no VA-API encoder, so NVIDIA GPUs on Linux need a Vulkan Video backend.
+- **FFmpeg bug:** its software HEVC decoder deblocks chroma differently from the specification with 16x16 CTUs, so the test with that size turns deblocking off.
 
 ### Phase 4 — Windows Hardware Backend
 - Build Media Foundation (MFT) + D3D11 zero-copy (`IMFDXGIDeviceManager`) and/or Vulkan Video covering NVIDIA, AMD, and Intel GPUs.

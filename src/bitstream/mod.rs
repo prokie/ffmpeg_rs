@@ -23,6 +23,7 @@ use crate::frame::MAX_DIMENSION;
 pub mod av1;
 pub mod h264;
 pub mod hevc;
+pub mod levels;
 pub mod nal;
 mod syntax;
 mod vui;
@@ -42,7 +43,7 @@ pub enum SliceKind {
 }
 
 /// Checks the size of a 4:2:0 stream to write headers for.
-fn check_even_dimensions(width: u32, height: u32) -> Result<()> {
+pub(crate) fn check_even_dimensions(width: u32, height: u32) -> Result<()> {
     let reason = if width == 0 || height == 0 {
         "dimensions must be non-zero"
     } else if width > MAX_DIMENSION || height > MAX_DIMENSION {

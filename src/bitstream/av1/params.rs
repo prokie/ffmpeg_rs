@@ -610,6 +610,50 @@ impl Default for GlobalMotion {
     }
 }
 
+impl GlobalMotion {
+    /// Returns whether blocks can be warped by this motion (`warpValid`, section 7.11.3.6).
+    /// Otherwise they are moved without changing their shape.
+    #[must_use]
+    pub fn is_warp_valid(&self) -> bool {
+        /// Divides by `1 << shift` and rounds to the nearest integer, away from zero.
+        fn round(value: i64, shift: u32) -> i64 {
+            let rounded = (value.abs() + (1 << shift >> 1)) >> shift;
+            rounded * value.signum()
+        }
+        let [_, _, a, b, c, d] = self.params.map(i64::from);
+        if a <= 0 {
+            return false;
+        }
+        // Approximate division by `a` (section 7.11.3.7).
+        let log2 = a.ilog2();
+        let rest = a - (1 << log2);
+        let index = if log2 > 8 {
+            round(rest, log2 - 8)
+        } else {
+            rest << (8 - log2)
+        };
+        let divisor = 256 + index;
+        let factor = ((1 << 22) + divisor / 2) / divisor; // `Div_Lut`
+        let divide = |value: i64| {
+            let product = i128::from(value) * i128::from(factor);
+            let shift = log2 + 14;
+            let rounded = (product.abs() + (1 << shift >> 1)) >> shift;
+            rounded * product.signum()
+        };
+
+        let one = 1 << 16;
+        let shear = |value: i128| {
+            let value = value.clamp(-32_768, 32_767) as i64;
+            (round(value, 6) << 6).abs()
+        };
+        let alpha = shear((a - one).into());
+        let beta = shear(b.into());
+        let gamma = shear(divide(c << 16));
+        let delta = shear(i128::from(d) - divide(b * c) - i128::from(one));
+        4 * alpha + 7 * beta < one && 4 * gamma + 4 * delta < one
+    }
+}
+
 /// Codes the global motion of an inter frame relative to that of its primary reference frame.
 pub(super) fn global_motion_params<S: Syntax>(
     s: &mut S,
@@ -944,6 +988,29 @@ impl FrameHeader {
 mod tests {
     use super::*;
     use crate::bitstream::syntax::{BitReader, BitWriter};
+
+    #[test]
+    fn strong_warps_are_invalid() {
+        let is_valid = |a, b, c, d| {
+            let motion = GlobalMotion {
+                kind: GlobalMotionType::Affine,
+                params: [0, 0, a, b, c, d],
+            };
+            motion.is_warp_valid()
+        };
+        const ONE: i32 = 1 << 16;
+        assert!(is_valid(ONE, 0, 0, ONE));
+        // The limit is a zoom by a quarter, or a seventh of a pixel per row.
+        assert!(is_valid(ONE + ONE / 4 - 64, 0, 0, ONE));
+        assert!(!is_valid(ONE + ONE / 4, 0, 0, ONE));
+        assert!(is_valid(ONE, ONE / 7 - 64, 0, ONE));
+        assert!(!is_valid(ONE, ONE / 7 + 64, 0, ONE));
+        assert!(!is_valid(ONE, 0, ONE / 4, ONE));
+        assert!(!is_valid(ONE, 0, 0, ONE - ONE / 4));
+        assert!(!is_valid(0, 0, 0, ONE));
+        assert!(!is_valid(i32::MIN, i32::MIN, i32::MIN, i32::MIN));
+        assert!(!is_valid(1, i32::MAX, i32::MAX, i32::MAX));
+    }
 
     #[test]
     fn values_near_a_reference_round_trip() {

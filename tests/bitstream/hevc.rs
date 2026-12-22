@@ -237,7 +237,7 @@ fn unusual_headers() -> (Vps, Sps, Pps, SliceHeader) {
         lists[3] = ScalingList::Predicted(1);
     }
 
-    let mut sps = Sps::new(120, 854, 480, 16, 4).unwrap();
+    let mut sps = Sps::new(120, 854, 480, (16, 16), 4).unwrap();
     sps.sps_max_sub_layers_minus1 = 1;
     sps.profile_tier_level.general.profile_idc = 4;
     sps.profile_tier_level.general.constraint_flags = 0x9e80_0000_0000;
@@ -812,7 +812,7 @@ fn copy_picture(header: &SliceHeader, sps: &Sps, pps: &Pps) -> Vec<u8> {
 #[test]
 fn generated_headers_decode_with_ffmpeg() {
     for (width, height) in [(1920, 1080), (1366, 768), (320, 180), (16, 16), (2, 2)] {
-        let mut sps = Sps::new(120, width, height, 16, 1).unwrap();
+        let mut sps = Sps::new(120, width, height, (64, 16), 1).unwrap();
         use_pcm_blocks(&mut sps);
         let pps = Pps::default();
         let mut decoder = OracleDecoder::new(Codec::Hevc).unwrap();
@@ -852,8 +852,8 @@ fn generated_headers_decode_with_ffmpeg() {
         }
         assert_eq!(frame_count, 4);
     }
-    assert!(Sps::new(120, 1920, 1080, 12, 1).is_err());
-    assert!(Sps::new(120, 1920, 1081, 16, 1).is_err());
+    assert!(Sps::new(120, 1920, 1080, (16, 12), 1).is_err());
+    assert!(Sps::new(120, 1920, 1081, (16, 16), 1).is_err());
 }
 
 /// Generates random reference structures with reordering and long-term references. Predicted
@@ -866,7 +866,7 @@ fn random_reference_structures_match_ffmpeg() {
     let mut uses = [0; 3];
     let mut predicted_sets = 0;
     for stream in 0..150 {
-        let mut sps = Sps::new(120, 16, 16, 16, 8).unwrap();
+        let mut sps = Sps::new(120, 16, 16, (16, 16), 8).unwrap();
         use_pcm_blocks(&mut sps);
         sps.log2_max_pic_order_cnt_lsb_minus4 = 0;
         sps.sub_layer_ordering.entries[0].max_num_reorder_pics = 3;

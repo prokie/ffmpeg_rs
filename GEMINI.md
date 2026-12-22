@@ -7,9 +7,12 @@ Be concise.
 - `src/lib.rs` — public library entry point.
 - `src/codec.rs` — packet and frame types shared by all codecs.
 - `src/bitstream/{h264,hevc,av1}/` — header parsers/writers and DPBs. `syntax.rs` defines the `Syntax` trait: each header has one function that both parses and writes it.
-- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for Linux system FFmpeg (`#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
+- `src/vaapi/` — hardware encoding/decoding on Linux: `ffi.rs` (hand-written libva bindings), `display.rs`, `surface.rs`, `dma_buf.rs`, `converter.rs` (GPU color conversion), and one file per codec in `encoder/` and `decoder/`.
+- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for Linux system FFmpeg (`#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs` shares GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
 - `tests/ffmpeg_compare.rs` — differential comparison tests and pixel/PSNR helpers.
 - `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode VA-API streams only through `common::encode`, which keeps hardware encoders from running at the same time.
+- `tests/vaapi/` — hardware encoder, decoder, and DMA-BUF tests. They are skipped without a suitable GPU. Broken streams can hang the video engine, so send only a few to the hardware.
+- `tests/vaapi_memory.rs` — 10,000-frame leak check, which only runs on request.
 - `build.rs` & `wrapper.h` — generates allowlisted `bindgen` bindings only when `ffmpeg-oracle` is enabled on Linux.
 
 ## Architecture rules
@@ -28,6 +31,7 @@ Every new converter, bitstream parser, encoder, or decoder must include tests co
 ## Verification & Quality Checks
 - **Build:** `cargo build` (must succeed with zero warnings and zero FFmpeg linkage)
 - **Tests:** `cargo test` (automatically runs Linux FFmpeg oracle comparison tests)
+- **Leaks (after changes to `src/vaapi`):** `cargo test --test vaapi_memory -- --ignored` (takes a minute)
 - **Clippy:** `cargo clippy --all-targets -- -D warnings`
 - **Format:** `cargo fmt --all` / `cargo fmt --check`
 - **Docs:** `cargo doc --no-deps` (no warnings; keep rustdoc on public items and non-obvious code)

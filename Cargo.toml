@@ -22,6 +22,9 @@ bindgen = { version = "0.73.2", default-features = false, features = [
 ] }
 pkg-config = "0.3.34"
 
+[profile.dev]
+# Tests compare many pixels. Overflow checks and debug assertions stay enabled.
+opt-level = 1
 
 [profile.release]
 opt-level = 3

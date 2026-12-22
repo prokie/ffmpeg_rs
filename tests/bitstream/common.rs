@@ -8,10 +8,15 @@ use ffmpeg_rs::ffmpeg_oracle::{
 };
 use ffmpeg_rs::{Codec, CpuFrame, DecodedFrame, EncodedPacket, PixelFormat};
 
+/// Returns the file that is locked while the video hardware is used.
+pub fn lock_file() -> File {
+    File::create(concat!(env!("CARGO_TARGET_TMPDIR"), "/hardware.lock")).unwrap()
+}
+
 /// Waits until no other test uses the video hardware, also in other processes, and keeps it reserved
 /// until the result is dropped. Video drivers can hang if several encoders run at the same time.
-fn lock_hardware() -> File {
-    let file = File::create(concat!(env!("CARGO_TARGET_TMPDIR"), "/hardware.lock")).unwrap();
+pub fn lock_hardware() -> File {
+    let file = lock_file();
     file.lock().unwrap();
     file
 }
@@ -82,6 +87,17 @@ pub fn clip(width: u32, height: u32, format: PixelFormat, count: usize) -> Vec<C
 ///
 /// Returns `None` for hardware encoders that are not available on this machine.
 pub fn encode(options: &EncoderOptions<'_>, count: usize) -> Option<Vec<EncodedPacket>> {
+    encode_frames(
+        options,
+        &clip(options.width, options.height, options.format, count),
+    )
+}
+
+/// Like [`encode`], but with other frames.
+pub fn encode_frames(
+    options: &EncoderOptions<'_>,
+    frames: &[CpuFrame],
+) -> Option<Vec<EncodedPacket>> {
     let is_hardware = options.name.ends_with("_vaapi");
     let _guard = is_hardware.then(lock_hardware);
     let (encoder, log) = capture_log(|| OracleEncoder::new(options));
@@ -93,9 +109,8 @@ pub fn encode(options: &EncoderOptions<'_>, count: usize) -> Option<Vec<EncodedP
         }
         Err(error) => panic!("{options:?}: {error}, {log:?}"),
     };
-    let frames = clip(options.width, options.height, options.format, count);
-    let packets = encoder.encode_all(&frames).unwrap();
-    assert_eq!(packets.len(), count, "{options:?}");
+    let packets = encoder.encode_all(frames).unwrap();
+    assert_eq!(packets.len(), frames.len(), "{options:?}");
     Some(packets)
 }
 

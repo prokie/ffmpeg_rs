@@ -18,9 +18,11 @@ pub mod raw {
 }
 
 mod codec;
+mod dma_buf;
 mod trace;
 
 pub use codec::{EncoderOptions, OracleDecoder, OracleEncoder, picture_numbers};
+pub use dma_buf::{export_dma_buf, read_dma_buf};
 pub(crate) use trace::record_element;
 pub use trace::{SyntaxElement, capture_log, record_syntax, silence_logs, trace_headers};
 

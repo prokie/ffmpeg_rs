@@ -98,7 +98,7 @@ pub struct SubLayerOrderingEntry {
 
 impl SubLayerOrdering {
     /// Returns the limits for the complete stream.
-    pub(super) fn highest(&self) -> SubLayerOrderingEntry {
+    pub(crate) fn highest(&self) -> SubLayerOrderingEntry {
         self.entries.last().copied().unwrap_or_default()
     }
 }
@@ -331,7 +331,8 @@ impl Sps {
     /// Creates parameters for an 8-bit 4:2:0 BT.709 stream without B-frames.
     ///
     /// `width` and `height` must be even. The coded size is rounded up to multiples of
-    /// `alignment`, which must be a power of two and at least 8, the smallest coding block size.
+    /// `alignment`, whose width and height must be powers of two and at least 8, the smallest
+    /// coding block size.
     /// `max_num_ref_frames` is the number of previous pictures that have to be kept.
     ///
     /// Coding tools are off and block sizes range from 8x8 to 64x64. Encoders that work
@@ -340,21 +341,26 @@ impl Sps {
         general_level_idc: u8,
         width: u32,
         height: u32,
-        alignment: u32,
+        alignment: (u32, u32),
         max_num_ref_frames: u8,
     ) -> Result<Self> {
         check_even_dimensions(width, height)?;
-        let coded_size = [width, height].map(|size| size.next_multiple_of(alignment.max(8)));
-        if !alignment.is_power_of_two() || alignment < 8 || coded_size > [MAX_DIMENSION; 2] {
+        let align = |size: u32, alignment: u32| {
+            let is_valid = alignment.is_power_of_two() && (8..=MAX_DIMENSION).contains(&alignment);
+            let aligned = is_valid.then(|| size.next_multiple_of(alignment));
+            aligned.filter(|&size| size <= MAX_DIMENSION)
+        };
+        let coded_size = [align(width, alignment.0), align(height, alignment.1)];
+        let [Some(coded_width), Some(coded_height)] = coded_size else {
             return Err(Error::InvalidDimensions {
                 width,
                 height,
                 reason: "size can't be rounded up to the alignment",
             });
-        }
+        };
         let window = Window {
-            right: ((coded_size[0] - width) / 2) as u16,
-            bottom: ((coded_size[1] - height) / 2) as u16,
+            right: ((coded_width - width) / 2) as u16,
+            bottom: ((coded_height - height) / 2) as u16,
             ..Window::default()
         };
         Ok(Self {
@@ -365,8 +371,8 @@ impl Sps {
                 sub_layers: Vec::new(),
             },
             chroma_format_idc: 1,
-            pic_width_in_luma_samples: coded_size[0] as u16,
-            pic_height_in_luma_samples: coded_size[1] as u16,
+            pic_width_in_luma_samples: coded_width as u16,
+            pic_height_in_luma_samples: coded_height as u16,
             conformance_window: (window != Window::default()).then_some(window),
             log2_max_pic_order_cnt_lsb_minus4: 4,
             sub_layer_ordering: SubLayerOrdering {
@@ -442,14 +448,14 @@ impl Sps {
     }
 
     /// Returns the width and height of the picture in coding tree blocks.
-    pub(super) fn size_in_ctbs(&self) -> (u32, u32) {
+    pub(crate) fn size_in_ctbs(&self) -> (u32, u32) {
         let (width, height) = self.coded_size();
         let ctb_size = 1 << self.ctb_log2_size();
         (width.div_ceil(ctb_size), height.div_ceil(ctb_size))
     }
 
     /// Returns `MaxPicOrderCntLsb`.
-    pub(super) fn max_poc_lsb(&self) -> i32 {
+    pub(crate) fn max_poc_lsb(&self) -> i32 {
         1 << (self.log2_max_pic_order_cnt_lsb_minus4 + 4)
     }
 

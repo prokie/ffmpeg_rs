@@ -65,8 +65,9 @@ pub struct TileGroup {
 
 /// Parses OBUs and stores the headers that later ones refer to.
 ///
-/// Most AV1 streams contain nothing that shows if a packet is missing. After a loss, frames up to
-/// the next keyframe may be parsed without error although their references are wrong.
+/// Most AV1 streams contain nothing that shows if a packet is missing. Unless
+/// [`forget_references`](Self::forget_references) is called after a loss, frames up to the next
+/// keyframe may be parsed without error although their references are wrong.
 #[derive(Debug, Clone, Default)]
 pub struct Parser {
     sequence: Option<Arc<SequenceHeader>>,
@@ -112,8 +113,7 @@ impl Parser {
                 }
                 if !previous.is_some_and(|previous| sequence.is_same_sequence(&previous)) {
                     // A new sequence can't refer to frames of the last one.
-                    self.references = Dpb::new();
-                    self.current = None;
+                    self.forget_references();
                 }
                 self.sequence = Some(Arc::clone(&sequence));
                 Ok(Unit::Sequence(sequence))
@@ -131,6 +131,13 @@ impl Parser {
             ObuType::TILE_GROUP => Ok(Unit::TileGroup(self.tile_group(reader, obu)?)),
             _ => Ok(Unit::Other(obu_type)),
         }
+    }
+
+    /// Rejects frames that refer to earlier ones with [`Error::MissingReference`] until the next
+    /// keyframe. Call this if a packet was lost.
+    pub fn forget_references(&mut self) {
+        self.references = Dpb::new();
+        self.current = None;
     }
 
     fn frame_header(&mut self, reader: &mut BitReader<'_>, layer: Layer) -> Result<Arc<Frame>> {

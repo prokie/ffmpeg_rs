@@ -241,7 +241,7 @@ impl Sps {
     }
 
     /// Returns `MaxFrameNum`.
-    pub(super) fn max_frame_num(&self) -> u32 {
+    pub(crate) fn max_frame_num(&self) -> u32 {
         1 << (self.log2_max_frame_num_minus4 + 4)
     }
 

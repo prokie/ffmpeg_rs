@@ -1,4 +1,5 @@
-//! Error types for frame validation, color conversion/scaling, and bitstream parsing/writing.
+//! Error types for frame validation, color conversion/scaling, bitstream parsing/writing, and
+//! hardware encoding/decoding.
 
 use std::fmt;
 
@@ -71,6 +72,17 @@ pub enum Error {
     /// did not start at a keyframe or because packets were lost. Decoding can resume at the next
     /// keyframe.
     MissingReference,
+    /// A setting of an encoder has a value that makes no sense or that nothing supports.
+    InvalidSetting(&'static str),
+    /// This system has no hardware, driver, or library for the requested operation.
+    NotAvailable(&'static str),
+    /// A hardware driver reported an error.
+    Driver {
+        /// Name of the driver function that failed.
+        function: &'static str,
+        /// Error message of the driver.
+        message: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -114,6 +126,9 @@ impl fmt::Display for Error {
             Self::Unsupported(feature) => write!(f, "unsupported bitstream feature: {feature}"),
             Self::MissingParameterSet { kind, id } => write!(f, "missing {kind} with id {id}"),
             Self::MissingReference => write!(f, "missing reference picture"),
+            Self::InvalidSetting(problem) => write!(f, "invalid setting: {problem}"),
+            Self::NotAvailable(what) => write!(f, "not available: {what}"),
+            Self::Driver { function, message } => write!(f, "{function} failed: {message}"),
         }
     }
 }

@@ -101,7 +101,7 @@ impl Packet {
     }
 }
 
-fn new_frame() -> Result<Handle<raw::AVFrame>, String> {
+pub(super) fn new_frame() -> Result<Handle<raw::AVFrame>, String> {
     // SAFETY: `av_frame_alloc` has no requirements.
     Handle::new(unsafe { raw::av_frame_alloc() }, raw::av_frame_free)
 }
@@ -152,7 +152,10 @@ impl OracleEncoder {
         let surfaces = options
             .name
             .ends_with("_vaapi")
-            .then(|| Self::vaapi_surfaces(options))
+            .then(|| {
+                let size = (options.width, options.height);
+                vaapi_surfaces(options.format, size, 20)
+            })
             .transpose()?;
         // SAFETY: `context` is valid and not opened yet, so its fields may be changed. The option
         // dictionary is freed after opening.
@@ -194,38 +197,6 @@ impl OracleEncoder {
         Ok(Self { context, surfaces })
     }
 
-    fn vaapi_surfaces(options: &EncoderOptions<'_>) -> Result<Handle<raw::AVBufferRef>, String> {
-        // SAFETY: the device and frame contexts are created and initialized as
-        // `libavutil/hwcontext.h` requires. The frame context keeps its own device reference.
-        unsafe {
-            let mut device = ptr::null_mut();
-            let result = raw::av_hwdevice_ctx_create(
-                &mut device,
-                raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-            );
-            check("av_hwdevice_ctx_create", result)?;
-            let device = Handle::new(device, raw::av_buffer_unref)?;
-            let surfaces = Handle::new(
-                raw::av_hwframe_ctx_alloc(device.ptr()),
-                raw::av_buffer_unref,
-            )?;
-            let frames = &mut *(*surfaces.ptr()).data.cast::<raw::AVHWFramesContext>();
-            frames.format = raw::AVPixelFormat_AV_PIX_FMT_VAAPI;
-            frames.sw_format = to_av_pixel_format(options.format);
-            frames.width = options.width as c_int;
-            frames.height = options.height as c_int;
-            frames.initial_pool_size = 20;
-            check(
-                "av_hwframe_ctx_init",
-                raw::av_hwframe_ctx_init(surfaces.ptr()),
-            )?;
-            Ok(surfaces)
-        }
-    }
-
     /// Encodes one frame, as an IDR frame if `force_keyframe` is set, and returns the packets that
     /// are ready in decoding order.
     pub fn encode(
@@ -234,39 +205,12 @@ impl OracleEncoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedPacket>, String> {
-        let mut input = new_frame()?;
-        // SAFETY: `input` is allocated with the size and format of `frame`, whose planes were
-        // validated for them, so all rows are in bounds of both. If the encoder reads surfaces, a
-        // new surface replaces it.
+        let mut input = to_av_frame(frame)?;
+        if let Some(surfaces) = &self.surfaces {
+            input = upload(surfaces, &input)?;
+        }
+        // SAFETY: the frame is valid.
         unsafe {
-            let f = &mut *input.ptr();
-            f.width = frame.width() as c_int;
-            f.height = frame.height() as c_int;
-            f.format = to_av_pixel_format(frame.format());
-            check("av_frame_get_buffer", raw::av_frame_get_buffer(f, 0))?;
-            let (layouts, count) = frame
-                .format()
-                .plane_layouts(frame.width(), frame.height())
-                .map_err(|e| e.to_string())?;
-            for (p, layout) in layouts[..count].iter().enumerate() {
-                for y in 0..layout.height {
-                    let row = &frame.plane(p)[y * frame.stride(p)..][..layout.width_bytes];
-                    let target = f.data[p].add(y * f.linesize[p] as usize);
-                    ptr::copy_nonoverlapping(row.as_ptr(), target, row.len());
-                }
-            }
-            if let Some(surfaces) = &self.surfaces {
-                let surface = new_frame()?;
-                check(
-                    "av_hwframe_get_buffer",
-                    raw::av_hwframe_get_buffer(surfaces.ptr(), surface.ptr(), 0),
-                )?;
-                check(
-                    "av_hwframe_transfer_data",
-                    raw::av_hwframe_transfer_data(surface.ptr(), input.ptr(), 0),
-                )?;
-                input = surface;
-            }
             let f = &mut *input.ptr();
             f.pts = pts_us as i64;
             f.color_range = raw::AVColorRange_AVCOL_RANGE_MPEG;
@@ -396,12 +340,95 @@ impl OracleDecoder {
     }
 }
 
+/// Creates a pool of pictures in GPU memory.
+pub(super) fn vaapi_surfaces(
+    format: PixelFormat,
+    (width, height): (u32, u32),
+    count: c_int,
+) -> Result<Handle<raw::AVBufferRef>, String> {
+    // SAFETY: the device and frame contexts are created and initialized as
+    // `libavutil/hwcontext.h` requires. The frame context keeps its own device reference.
+    unsafe {
+        let mut device = ptr::null_mut();
+        let result = raw::av_hwdevice_ctx_create(
+            &mut device,
+            raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        );
+        check("av_hwdevice_ctx_create", result)?;
+        let device = Handle::new(device, raw::av_buffer_unref)?;
+        let surfaces = Handle::new(
+            raw::av_hwframe_ctx_alloc(device.ptr()),
+            raw::av_buffer_unref,
+        )?;
+        let frames = &mut *(*surfaces.ptr()).data.cast::<raw::AVHWFramesContext>();
+        frames.format = raw::AVPixelFormat_AV_PIX_FMT_VAAPI;
+        frames.sw_format = to_av_pixel_format(format);
+        frames.width = width as c_int;
+        frames.height = height as c_int;
+        frames.initial_pool_size = count;
+        check(
+            "av_hwframe_ctx_init",
+            raw::av_hwframe_ctx_init(surfaces.ptr()),
+        )?;
+        Ok(surfaces)
+    }
+}
+
+/// Copies a frame.
+pub(super) fn to_av_frame(frame: &CpuFrameRef<'_>) -> Result<Handle<raw::AVFrame>, String> {
+    let copy = new_frame()?;
+    let (layouts, count) = frame
+        .format()
+        .plane_layouts(frame.width(), frame.height())
+        .map_err(|e| e.to_string())?;
+    // SAFETY: `copy` is allocated with the size and format of `frame`, whose planes were validated
+    // for them, so all rows are in bounds of both.
+    unsafe {
+        let f = &mut *copy.ptr();
+        f.width = frame.width() as c_int;
+        f.height = frame.height() as c_int;
+        f.format = to_av_pixel_format(frame.format());
+        check("av_frame_get_buffer", raw::av_frame_get_buffer(f, 0))?;
+        for (p, layout) in layouts[..count].iter().enumerate() {
+            for y in 0..layout.height {
+                let row = &frame.plane(p)[y * frame.stride(p)..][..layout.width_bytes];
+                let target = f.data[p].add(y * f.linesize[p] as usize);
+                ptr::copy_nonoverlapping(row.as_ptr(), target, row.len());
+            }
+        }
+    }
+    Ok(copy)
+}
+
+/// Copies a frame to GPU memory.
+pub(super) fn upload(
+    surfaces: &Handle<raw::AVBufferRef>,
+    frame: &Handle<raw::AVFrame>,
+) -> Result<Handle<raw::AVFrame>, String> {
+    let surface = new_frame()?;
+    // SAFETY: the pool and the frame are valid, and `surface` is empty.
+    unsafe {
+        check(
+            "av_hwframe_get_buffer",
+            raw::av_hwframe_get_buffer(surfaces.ptr(), surface.ptr(), 0),
+        )?;
+        check(
+            "av_hwframe_transfer_data",
+            raw::av_hwframe_transfer_data(surface.ptr(), frame.ptr(), 0),
+        )?;
+    }
+    Ok(surface)
+}
+
 /// Copies a decoded frame.
 ///
 /// # Safety
 ///
 /// `f` must be a valid frame in CPU memory.
-unsafe fn copy_frame(f: &raw::AVFrame) -> Result<DecodedFrame, String> {
+pub(super) unsafe fn copy_frame(f: &raw::AVFrame) -> Result<DecodedFrame, String> {
     let format = match f.format {
         raw::AVPixelFormat_AV_PIX_FMT_YUV420P => PixelFormat::Yuv420p,
         raw::AVPixelFormat_AV_PIX_FMT_YUV444P => PixelFormat::Yuv444p,

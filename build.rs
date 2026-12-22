@@ -83,6 +83,7 @@ fn main() {
         .allowlist_function("av_hwframe_ctx_alloc")
         .allowlist_function("av_hwframe_ctx_init")
         .allowlist_function("av_hwframe_get_buffer")
+        .allowlist_function("av_hwframe_map")
         .allowlist_function("av_hwframe_transfer_data")
         // libswscale.
         .allowlist_function("sws_alloc_context")
@@ -99,6 +100,7 @@ fn main() {
         .allowlist_type("AVCodecContext")
         .allowlist_type("AVCodecID")
         .allowlist_type("AVDictionary")
+        .allowlist_type("AVDRMFrameDescriptor")
         .allowlist_type("AVFrame")
         .allowlist_type("AVHWDeviceType")
         .allowlist_type("AVHWFramesContext")
@@ -114,6 +116,7 @@ fn main() {
         .allowlist_var("AV_FRAME_FLAG_KEY")
         .allowlist_var("AV_BUFFER_FLAG_READONLY")
         .allowlist_var("AV_CODEC_FLAG_LOW_DELAY")
+        .allowlist_var("AV_HWFRAME_MAP_READ")
         .allowlist_var("AV_NOPTS_VALUE")
         .allowlist_var("FF_DEBUG_MMCO")
         .allowlist_var("FFMPEG_RS_SWS_FAST_BILINEAR")

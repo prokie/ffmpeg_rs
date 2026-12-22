@@ -20,8 +20,8 @@ impl CropRect {
     /// Returns the size that is left of a `width`x`height` picture.
     pub(crate) fn apply(self, (width, height): (u32, u32)) -> (u32, u32) {
         (
-            width.saturating_sub(self.left + self.right),
-            height.saturating_sub(self.top + self.bottom),
+            width.saturating_sub(self.left.saturating_add(self.right)),
+            height.saturating_sub(self.top.saturating_add(self.bottom)),
         )
     }
 }
