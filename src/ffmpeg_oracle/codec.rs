@@ -371,14 +371,43 @@ pub(super) fn hardware_frames(
     count: c_int,
     configure: impl FnOnce(&mut raw::AVHWFramesContext),
 ) -> Result<Handle<raw::AVBufferRef>, String> {
-    // SAFETY: the device and frame contexts are created and initialized as
-    // `libavutil/hwcontext.h` requires. The frame context keeps its own device reference.
+    let device = open_device(device_type, None)?;
+    frames_on_device(
+        &device,
+        hardware_format,
+        format,
+        (width, height),
+        count,
+        configure,
+    )
+}
+
+/// Opens a GPU, which is the default one without a name.
+pub(super) fn open_device(
+    device_type: raw::AVHWDeviceType,
+    name: Option<&CStr>,
+) -> Result<Handle<raw::AVBufferRef>, String> {
+    let name = name.map_or(ptr::null(), CStr::as_ptr);
+    let mut device = ptr::null_mut();
+    // SAFETY: the name is null or a C string, and the device is written to a local variable.
+    let result =
+        unsafe { raw::av_hwdevice_ctx_create(&mut device, device_type, name, ptr::null_mut(), 0) };
+    check("av_hwdevice_ctx_create", result)?;
+    Handle::new(device, raw::av_buffer_unref)
+}
+
+/// Like [`hardware_frames`], but for a device that is already open.
+pub(super) fn frames_on_device(
+    device: &Handle<raw::AVBufferRef>,
+    hardware_format: raw::AVPixelFormat,
+    format: PixelFormat,
+    (width, height): (u32, u32),
+    count: c_int,
+    configure: impl FnOnce(&mut raw::AVHWFramesContext),
+) -> Result<Handle<raw::AVBufferRef>, String> {
+    // SAFETY: the frame context is created and initialized as `libavutil/hwcontext.h` requires. It
+    // keeps its own device reference.
     unsafe {
-        let mut device = ptr::null_mut();
-        let result =
-            raw::av_hwdevice_ctx_create(&mut device, device_type, ptr::null(), ptr::null_mut(), 0);
-        check("av_hwdevice_ctx_create", result)?;
-        let device = Handle::new(device, raw::av_buffer_unref)?;
         let surfaces = Handle::new(
             raw::av_hwframe_ctx_alloc(device.ptr()),
             raw::av_buffer_unref,

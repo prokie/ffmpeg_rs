@@ -6,6 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::dma_buf::{self, Sharing};
 use super::ffi::*;
 use super::profile::{Limits, Operation, Profile, VideoCodec};
 use crate::common::Capability;
@@ -37,12 +38,16 @@ pub(super) struct Inner {
     pub(super) functions: DeviceFunctions,
     pub(super) decode_functions: Option<DecodeFunctions>,
     pub(super) encode_functions: Option<EncodeFunctions>,
+    /// Not present if the driver can't share pictures.
+    pub(super) sharing: Option<Sharing>,
     pub(super) handle: VkDevice,
     _instance: Instance,
     driver: String,
     memory: VkPhysicalDeviceMemoryProperties,
-    decode_queue: Option<Queue>,
-    encode_queue: Option<Queue>,
+    /// At most one for each family.
+    queues: Vec<Queue>,
+    /// The queue family for each [`QueueKind`], in the order of its variants.
+    families: [Option<u32>; 3],
     profiles: Vec<(Profile, Limits)>,
     /// Whether the driver has given up after an error.
     is_lost: AtomicBool,
@@ -58,7 +63,33 @@ unsafe impl Send for Inner {}
 // SAFETY: see above.
 unsafe impl Sync for Inner {}
 
-/// A queue that executes the commands of all encoders or decoders in order.
+/// What commands are used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueKind {
+    Decode,
+    Encode,
+    /// Compute shaders.
+    Convert,
+}
+
+impl From<Operation> for QueueKind {
+    fn from(operation: Operation) -> Self {
+        match operation {
+            Operation::Decode => Self::Decode,
+            Operation::Encode => Self::Encode,
+        }
+    }
+}
+
+/// The number of a submission to a queue.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SubmissionId {
+    pub(super) queue: QueueKind,
+    /// Zero stands for no submission.
+    pub(super) number: u64,
+}
+
+/// A queue that executes the commands of all encoders, decoders, or converters in order.
 struct Queue {
     family: u32,
     handle: VkQueue,
@@ -86,10 +117,7 @@ impl Drop for Inner {
         // semaphores are left. They are not in use anymore when the device is idle.
         unsafe {
             (self.functions.vkDeviceWaitIdle)(self.handle);
-            for queue in [&self.decode_queue, &self.encode_queue]
-                .into_iter()
-                .flatten()
-            {
+            for queue in &self.queues {
                 (self.functions.vkDestroySemaphore)(self.handle, queue.finished, ptr::null());
             }
             (self.functions.vkDestroyDevice)(self.handle, ptr::null());
@@ -104,9 +132,9 @@ impl fmt::Debug for Device {
 }
 
 /// A GPU that was not opened yet.
-struct Candidate<'a> {
-    functions: &'a InstanceFunctions,
-    handle: VkPhysicalDevice,
+pub(super) struct Candidate<'a> {
+    pub(super) functions: &'a InstanceFunctions,
+    pub(super) handle: VkPhysicalDevice,
 }
 
 impl Instance {
@@ -161,7 +189,7 @@ impl Instance {
 }
 
 /// Calls a function that returns a list: first to get the number of entries, then to get them.
-fn list<T: Clone>(
+pub(super) fn list<T: Clone>(
     empty: T,
     get: impl Fn(&mut u32, *mut T) -> VkResult,
 ) -> std::result::Result<Vec<T>, VkResult> {
@@ -219,10 +247,10 @@ impl Candidate<'_> {
         names.collect()
     }
 
-    /// Returns the queue family for an operation, and the codecs it supports.
+    /// Returns the queue family for something, and the codecs it supports.
     ///
     /// The queue has to support copies too, so that pictures don't have to change queues.
-    fn queue_family(&self, operation: Operation) -> Option<(u32, u32)> {
+    fn queue_family(&self, kind: QueueKind) -> Option<(u32, u32)> {
         let mut count = 0;
         // SAFETY: the device exists. Without a list, only the number is written.
         unsafe {
@@ -248,15 +276,17 @@ impl Candidate<'_> {
                 families.as_mut_ptr(),
             );
         }
-        let required = VK_QUEUE_TRANSFER_BIT
-            | match operation {
-                Operation::Decode => VK_QUEUE_VIDEO_DECODE_BIT_KHR,
-                Operation::Encode => VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
-            };
+        let (required, avoided) = match kind {
+            QueueKind::Decode => (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR, 0),
+            QueueKind::Encode => (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_VIDEO_ENCODE_BIT_KHR, 0),
+            // Other queues don't have to wait for what is being drawn.
+            QueueKind::Convert => (VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT),
+        };
         let flags = families
             .iter()
             .map(|family| family.queueFamilyProperties.queueFlags);
-        let index = flags.into_iter().position(|f| f & required == required)?;
+        let flags = flags.enumerate().filter(|(_, f)| f & required == required);
+        let (index, _) = flags.min_by_key(|(_, f)| f & avoided)?;
         Some((index as u32, codecs[index].videoCodecOperations))
     }
 
@@ -390,7 +420,7 @@ impl Candidate<'_> {
             if !EXTENSIONS.iter().all(|name| has(name)) || !has(operation_extension(operation)) {
                 continue;
             }
-            let Some((_, codecs)) = self.queue_family(operation) else {
+            let Some((_, codecs)) = self.queue_family(operation.into()) else {
                 continue;
             };
             for codec in VideoCodec::ALL {
@@ -470,40 +500,56 @@ impl Device {
             let Some(driver) = candidate.driver() else {
                 continue;
             };
-            let profiles = candidate.profiles(&candidate.extensions());
+            let extensions = candidate.extensions();
+            let profiles = candidate.profiles(&extensions);
             if !profiles.is_empty() {
-                found = Some((candidate.handle, driver, profiles));
+                let layouts = dma_buf::layouts(&candidate, &extensions);
+                found = Some((candidate.handle, driver, profiles, layouts));
                 break;
             }
         }
-        let (physical, driver, profiles) =
+        let (physical, driver, profiles, layouts) =
             found.ok_or(Error::NotAvailable("no GPU with a Vulkan Video driver"))?;
-        Self::create(instance, physical, driver, profiles)
+        Self::create(instance, physical, driver, profiles, layouts)
     }
 
+    /// `layouts` contains the layouts of shared pictures, if the driver supports sharing.
     fn create(
         instance: Instance,
         physical: VkPhysicalDevice,
         driver: String,
         profiles: Vec<(Profile, Limits)>,
+        layouts: Option<Vec<dma_buf::Layout>>,
     ) -> Result<Self> {
         let candidate = Candidate {
             functions: &instance.functions,
             handle: physical,
         };
-        let family = |operation| {
-            let is_used = profiles.iter().any(|(p, _)| p.operation == operation);
-            is_used.then(|| candidate.queue_family(operation)).flatten()
+        let is_used = |operation| profiles.iter().any(|(p, _)| p.operation == operation);
+        let family = |kind: QueueKind, is_used: bool| {
+            let family = is_used.then(|| candidate.queue_family(kind)).flatten();
+            family.map(|(index, _)| index)
         };
-        let families = [Operation::Decode, Operation::Encode]
-            .map(|operation| family(operation).map(|(index, _)| (operation, index)));
+        let convert_family = family(QueueKind::Convert, layouts.is_some());
+        let layouts = layouts.filter(|_| convert_family.is_some());
+        let families = [
+            family(QueueKind::Decode, is_used(Operation::Decode)),
+            family(QueueKind::Encode, is_used(Operation::Encode)),
+            convert_family,
+        ];
         let mut extensions: Vec<*const c_char> = EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
-        for &(operation, _) in families.iter().flatten() {
-            extensions.push(operation_extension(operation).as_ptr());
+        for operation in [Operation::Decode, Operation::Encode] {
+            if is_used(operation) {
+                extensions.push(operation_extension(operation).as_ptr());
+            }
         }
         extensions.extend(profiles.iter().map(|(p, _)| p.extension().as_ptr()));
+        if layouts.is_some() {
+            extensions.extend(dma_buf::EXTENSIONS.iter().map(|e| e.as_ptr()));
+        }
 
-        let mut indices: Vec<u32> = families.iter().flatten().map(|&(_, index)| index).collect();
+        let mut indices: Vec<u32> = families.into_iter().flatten().collect();
+        indices.sort_unstable();
         indices.dedup();
         let priority = 1.0;
         let queues: Vec<_> = indices
@@ -546,15 +592,22 @@ impl Device {
         };
         // SAFETY: `find` returns the address of the function with that name, or null. Drivers have
         // all functions of Vulkan 1.3 and of the enabled extensions, so the device is not leaked.
-        let (functions, decode_functions, encode_functions) = unsafe {
+        let (functions, decode_functions, encode_functions, sharing) = unsafe {
             (
                 DeviceFunctions::load(find)?,
-                families[0]
-                    .map(|_| DecodeFunctions::load(find))
+                is_used(Operation::Decode)
+                    .then(|| DecodeFunctions::load(find))
                     .transpose()?,
-                families[1]
-                    .map(|_| EncodeFunctions::load(find))
+                is_used(Operation::Encode)
+                    .then(|| EncodeFunctions::load(find))
                     .transpose()?,
+                match layouts {
+                    Some(layouts) => Some(Sharing {
+                        functions: DmaBufFunctions::load(find)?,
+                        layouts,
+                    }),
+                    None => None,
+                },
             )
         };
         let mut memory = VkPhysicalDeviceMemoryProperties::default();
@@ -567,21 +620,19 @@ impl Device {
             functions,
             decode_functions,
             encode_functions,
+            sharing,
             handle,
             _instance: instance,
             driver,
             memory,
-            decode_queue: None,
-            encode_queue: None,
+            queues: Vec::new(),
+            families,
             profiles,
             is_lost: AtomicBool::new(false),
         };
-        for &(operation, family) in families.iter().flatten() {
+        for family in indices {
             let queue = Queue::new(&inner, family)?;
-            match operation {
-                Operation::Decode => inner.decode_queue = Some(queue),
-                Operation::Encode => inner.encode_queue = Some(queue),
-            }
+            inner.queues.push(queue);
         }
         Ok(Self(Arc::new(inner)))
     }
@@ -633,21 +684,20 @@ impl Device {
         index.map(|index| index as u32)
     }
 
-    fn queue(&self, operation: Operation) -> Result<&Queue> {
-        let queue = match operation {
-            Operation::Decode => &self.0.decode_queue,
-            Operation::Encode => &self.0.encode_queue,
-        };
-        queue.as_ref().ok_or(Error::NotAvailable(
+    pub(super) fn queue_family(&self, kind: QueueKind) -> Result<u32> {
+        self.0.families[kind as usize].ok_or(Error::NotAvailable(
             "the GPU has no queue for this operation",
         ))
     }
 
-    pub(super) fn queue_family(&self, operation: Operation) -> Result<u32> {
-        Ok(self.queue(operation)?.family)
+    fn queue(&self, kind: QueueKind) -> Result<&Queue> {
+        let family = self.queue_family(kind)?;
+        let mut queues = self.0.queues.iter();
+        let queue = queues.find(|queue| queue.family == family);
+        Ok(queue.expect("every family has a queue"))
     }
 
-    /// Starts to execute commands, and returns the number to [`wait`](Self::wait) for.
+    /// Starts to execute commands, after the GPU has finished `earlier`.
     ///
     /// # Safety
     ///
@@ -655,10 +705,20 @@ impl Device {
     /// exist until they have finished.
     pub(super) unsafe fn submit(
         &self,
-        operation: Operation,
+        kind: QueueKind,
         commands: VkCommandBuffer,
-    ) -> Result<u64> {
-        let queue = self.queue(operation)?;
+        earlier: Option<SubmissionId>,
+    ) -> Result<SubmissionId> {
+        let queue = self.queue(kind)?;
+        let wait = match earlier {
+            Some(earlier) => Some(VkSemaphoreSubmitInfo {
+                semaphore: self.queue(earlier.queue)?.finished,
+                value: earlier.number,
+                stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                ..Default::default()
+            }),
+            None => None,
+        };
         let mut submitted = queue
             .submitted
             .lock()
@@ -674,6 +734,8 @@ impl Device {
             ..Default::default()
         };
         let info = VkSubmitInfo2 {
+            waitSemaphoreInfoCount: wait.is_some().into(),
+            pWaitSemaphoreInfos: wait.as_ref().map_or(ptr::null(), ptr::from_ref),
             commandBufferInfoCount: 1,
             pCommandBufferInfos: &commands,
             signalSemaphoreInfoCount: 1,
@@ -685,32 +747,42 @@ impl Device {
         let result = unsafe { (self.0.functions.vkQueueSubmit2)(queue.handle, 1, &info, 0) };
         self.check("vkQueueSubmit2", result)?;
         *submitted += 1;
-        Ok(*submitted)
+        Ok(SubmissionId {
+            queue: kind,
+            number: *submitted,
+        })
     }
 
-    /// Waits until the submission with this number and all earlier ones have finished.
-    pub(super) fn wait(&self, operation: Operation, number: u64) -> Result<()> {
-        self.wait_for(operation, number, TIMEOUT)
+    /// Waits until a submission and all earlier ones to the same queue have finished.
+    pub(super) fn wait(&self, submission: SubmissionId) -> Result<()> {
+        self.wait_for(submission, TIMEOUT)
     }
 
     /// Like [`wait`](Self::wait), but without a time limit. Only returns an error if the GPU stopped
     /// to work, and doesn't use anything anymore.
-    pub(super) fn wait_forever(&self, operation: Operation, number: u64) -> Result<()> {
-        self.wait_for(operation, number, u64::MAX)
+    pub(super) fn wait_forever(&self, submission: SubmissionId) -> Result<()> {
+        self.wait_for(submission, u64::MAX)
     }
 
-    fn wait_for(&self, operation: Operation, number: u64, timeout: u64) -> Result<()> {
-        let queue = self.queue(operation)?;
+    fn wait_for(&self, submission: SubmissionId, timeout: u64) -> Result<()> {
         let info = VkSemaphoreWaitInfo {
             semaphoreCount: 1,
-            pSemaphores: &queue.finished,
-            pValues: &number,
+            pSemaphores: &self.queue(submission.queue)?.finished,
+            pValues: &submission.number,
             ..Default::default()
         };
         let functions = &self.0.functions;
         // SAFETY: the semaphore exists, and the structure is valid.
         let result = unsafe { (functions.vkWaitSemaphores)(self.0.handle, &info, timeout) };
         self.check("vkWaitSemaphores", result)
+    }
+
+    /// Returns the address of a function, or null. The name must be a C string.
+    #[cfg(all(test, feature = "ffmpeg-oracle"))]
+    pub(super) unsafe fn function(&self, name: *const c_char) -> *const c_void {
+        let find = self.0._instance.functions.vkGetDeviceProcAddr;
+        // SAFETY: the device exists, and the caller guarantees that the name is valid.
+        unsafe { find(self.0.handle, name) }
     }
 
     /// Checks the result of a function that waits for the GPU or gives it work.

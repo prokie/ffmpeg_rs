@@ -5,13 +5,15 @@ use std::ptr;
 use std::time::Instant;
 
 use super::commands::{COPY_WRITE, CPU_READ, Commands, ENCODE, NO_ACCESS, Recorder, transition};
-use super::device::{Device, RECONSTRUCTED_USAGE, SOURCE_USAGE};
+use super::converter::Converter;
+use super::device::{Device, QueueKind, RECONSTRUCTED_USAGE, SOURCE_USAGE, SubmissionId};
 use super::ffi::*;
-use super::memory::{Buffer, Image, Object};
+use super::memory::{Buffer, BufferLayout, Image, Object};
 use super::profile::{Limits, Operation, Profile, VideoCodec};
 use super::session::VideoSession;
 use crate::codec::{Codec, EncodedPacket, VideoEncoder};
 use crate::common::{BUFFER_DURATION, EncoderConfig, StageTimes, convert};
+use crate::dma_buf::DmaBuf;
 use crate::error::{Error, Result};
 use crate::frame::CpuFrameRef;
 use crate::scaler::{CpuScaler, ScalerConfig};
@@ -28,6 +30,8 @@ pub struct Encoder {
     scaler: CpuScaler,
     /// Not present after an error.
     session: Option<Session>,
+    /// Used for pictures in shared memory. Dropped after the session, which uses the result.
+    converter: Option<Converter>,
     /// Number of frames since the last keyframe, or `None` if a keyframe is needed.
     position: Option<u32>,
     times: StageTimes,
@@ -41,6 +45,7 @@ impl Encoder {
             config,
             scaler: CpuScaler::new(ScalerConfig::default()),
             session: Some(Session::new(device, &config)?),
+            converter: None,
             position: None,
             times: StageTimes::default(),
         })
@@ -52,10 +57,68 @@ impl Encoder {
         &self.config
     }
 
-    /// Returns how long the steps of encoding the last frame took. Encoding includes the upload.
+    /// Returns how long the steps of encoding the last frame took. Encoding includes the upload,
+    /// and the time that the GPU needs for the conversion of pictures in shared memory.
     #[must_use]
     pub fn last_stage_times(&self) -> StageTimes {
         self.times
+    }
+
+    /// Encodes the visible part of a picture in GPU memory, which the GPU converts and scales with
+    /// the same results as [`encode`](VideoEncoder::encode). RGB pictures must have full range, and
+    /// NV12 pictures limited-range BT.709 colors.
+    ///
+    /// The layout must be one of those that [`Device::dma_buf_modifiers`] returns. The picture is
+    /// not used anymore when this returns.
+    ///
+    /// Returns [`Error::NotAvailable`] if the driver can't share pictures, or if the user has no
+    /// access to the GPU's device file (`/dev/dri/renderD*`).
+    pub fn encode_dma_buf(&mut self, picture: &DmaBuf, pts_us: u64) -> Result<EncodedPacket> {
+        let converter = match &mut self.converter {
+            Some(converter) => converter,
+            none => none.insert(Converter::new(&self.device)?),
+        };
+        let session = match &mut self.session {
+            Some(session) => session,
+            none => none.insert(Session::new(&self.device, &self.config)?),
+        };
+        let start = Instant::now();
+        let size = (self.config.width, self.config.height);
+        // Nothing has changed if this fails.
+        let (buffer, submission) = converter.convert(picture, size, session.picture_size())?;
+        self.times = StageTimes {
+            convert: start.elapsed(),
+            ..StageTimes::default()
+        };
+        let packet = self.encode_source(Some((buffer, submission)), pts_us);
+        // Has finished before the encoder, unless that failed.
+        let released = self.converter.as_mut().map(Converter::release);
+        let packet = packet?;
+        released.transpose()?;
+        Ok(packet)
+    }
+
+    /// Encodes the result of a conversion, or the uploaded picture.
+    fn encode_source(
+        &mut self,
+        converted: Option<(VkBuffer, SubmissionId)>,
+        pts_us: u64,
+    ) -> Result<EncodedPacket> {
+        let session = self.session.as_mut().ok_or(Error::MissingReference)?;
+        let index = self.config.next_index(self.position);
+        let start = Instant::now();
+        let result = session.encode(&self.config, index, converted);
+        self.times.encode = start.elapsed();
+        self.position = result.is_ok().then_some(index);
+        if result.is_err() {
+            // The state of the driver is unknown now.
+            self.session = None;
+        }
+        Ok(EncodedPacket {
+            data: result?,
+            pts_us,
+            is_keyframe: index == 0,
+        })
     }
 }
 
@@ -96,28 +159,15 @@ impl VideoEncoder for Encoder {
             Some(session) => session,
             none => none.insert(Session::new(&self.device, &self.config)?),
         };
-        let index = self.config.next_index(self.position);
-
         let start = Instant::now();
         let size = (self.config.width, self.config.height);
-        self.times = StageTimes::default();
         // Nothing has changed if this fails.
         convert(&mut self.scaler, frame, size, session.upload_planes())?;
-        let converted = Instant::now();
-        self.times.convert = converted - start;
-
-        let result = session.encode(&self.config, index);
-        self.times.encode = converted.elapsed();
-        self.position = result.is_ok().then_some(index);
-        if result.is_err() {
-            // The state of the driver is unknown now.
-            self.session = None;
-        }
-        Ok(EncodedPacket {
-            data: result?,
-            pts_us,
-            is_keyframe: index == 0,
-        })
+        self.times = StageTimes {
+            convert: start.elapsed(),
+            ..StageTimes::default()
+        };
+        self.encode_source(None, pts_us)
     }
 }
 
@@ -191,6 +241,8 @@ struct Picture {
     index: u32,
     /// The slot of the previous picture, unless this is a keyframe.
     reference: Option<u8>,
+    /// The buffer with the picture, and what writes it. `None` stands for the uploaded picture.
+    converted: Option<(VkBuffer, SubmissionId)>,
 }
 
 /// Structures for a picture that depend on the codec.
@@ -238,14 +290,14 @@ impl Session {
             size.1.next_multiple_of(limits.granularity.1),
         );
         let reconstructed = || Image::new(device, profile, RECONSTRUCTED_USAGE, picture_size);
-        let (upload_size, _) = Image::buffer_layout(picture_size);
+        let upload_size = BufferLayout::new(picture_size, 1).len;
         // Twice as large as a picture without compression, because encoders may not check in time
         // if there is enough space.
         let coded_size = (picture_size.0 * picture_size.1 * 3) as usize + 0x10000;
         let coded_size = coded_size.next_multiple_of(limits.bitstream_alignment);
         let coded_usage = VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR;
         Ok(Self {
-            commands: Commands::new(device, Operation::Encode)?,
+            commands: Commands::new(device, QueueKind::Encode)?,
             codec,
             resources: Resources {
                 parameters: None,
@@ -265,20 +317,29 @@ impl Session {
         })
     }
 
+    /// Returns the size of the picture to encode, including padding.
+    fn picture_size(&self) -> (u32, u32) {
+        self.resources.source.size()
+    }
+
     /// Returns the planes of the picture to encode, and their strides.
     fn upload_planes(&mut self) -> [(&mut [u8], usize); 2] {
-        let size = self.resources.source.size();
-        let stride = size.0 as usize;
-        let (_, chroma_offset) = Image::buffer_layout(size);
+        let layout = BufferLayout::new(self.picture_size(), 1);
+        let stride = layout.stride as usize;
         // SAFETY: `encode` waits until the GPU has finished. If it fails, the session is not used
         // anymore.
         let data = unsafe { self.resources.upload.bytes_mut() };
-        let (y, uv) = data.split_at_mut(chroma_offset);
+        let (y, uv) = data.split_at_mut(layout.chroma_offset);
         [(y, stride), (uv, stride)]
     }
 
-    /// Encodes the uploaded picture, as a keyframe if `index` is 0.
-    fn encode(&mut self, config: &EncoderConfig, index: u32) -> Result<Vec<u8>> {
+    /// Encodes the result of a conversion or the uploaded picture, as a keyframe if `index` is 0.
+    fn encode(
+        &mut self,
+        config: &EncoderConfig,
+        index: u32,
+        converted: Option<(VkBuffer, SubmissionId)>,
+    ) -> Result<Vec<u8>> {
         let is_keyframe = index == 0;
         let (codec, resources) = (&mut self.codec, &mut self.resources);
         if is_keyframe && (codec.begin_sequence(config) || resources.parameters.is_none()) {
@@ -287,6 +348,7 @@ impl Session {
         let picture = Picture {
             index,
             reference: (!is_keyframe).then_some(self.previous as u8),
+            converted,
         };
         let target = 1 - self.previous;
         codec.describe_picture(&picture, &mut |info| {
@@ -308,13 +370,13 @@ impl Session {
 }
 
 impl Resources {
-    /// Starts to encode the uploaded picture, and to write what decoders will see to the slot
-    /// `target`.
+    /// Starts to encode a picture, and to write what decoders will see to the slot `target`.
     ///
     /// # Safety
     ///
     /// The pointers in `info` must be valid as described there. The GPU must have finished the
-    /// previous picture. `self` must not be changed before it has finished this one.
+    /// previous picture. `self` and the converted picture must not be changed before it has finished
+    /// this one.
     unsafe fn submit(
         &self,
         commands: &mut Commands,
@@ -353,6 +415,10 @@ impl Resources {
             pReferenceSlots: &slots[1],
             ..Default::default()
         };
+        let (source, converted) = match picture.converted {
+            Some((buffer, submission)) => (buffer, Some(submission)),
+            None => (self.upload.handle(), None),
+        };
         // The driver has to be told the current settings each time.
         let active = self.active.as_ref();
         with_rate_control(self, active, |active| {
@@ -390,20 +456,25 @@ impl Resources {
                 // SAFETY: the structures are valid, and the caller guarantees it for those in
                 // `info`. Everything they refer to is a part of `self`.
                 unsafe {
-                    commands.run(|recorder| self.record(recorder, &begin, control, &encode, target))
+                    commands.run(converted, |recorder| {
+                        self.record(recorder, source, &begin, control, &encode, target);
+                    })
                 }
             })
-        })
+        })?;
+        Ok(())
     }
 
-    /// Records the commands for a picture.
+    /// Records the commands for the picture in the buffer `source`.
     ///
     /// # Safety
     ///
-    /// The structures must be valid, and belong to `self`.
+    /// The structures must be valid, and belong to `self`. The buffer must have the layout and size
+    /// of `upload`.
     unsafe fn record(
         &self,
         recorder: &Recorder<'_>,
+        source: VkBuffer,
         begin: &VkVideoBeginCodingInfoKHR,
         control: Option<VkVideoCodingControlInfoKHR>,
         encode: &VkVideoEncodeInfoKHR,
@@ -419,7 +490,8 @@ impl Resources {
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         );
         let source_layout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
-        let regions = self.source.copy_regions();
+        let layout = BufferLayout::new(self.source.size(), 1);
+        let regions = self.source.copy_regions(&layout);
         // SAFETY: the caller guarantees that the structures are valid. The previous contents of
         // the source and of the target are not needed. The previous picture and the state of the
         // session were written by earlier commands. The buffer contains the complete picture.
@@ -435,7 +507,7 @@ impl Resources {
             recorder.barrier(Some((ENCODE, ENCODE)), &prepare);
             (encode_functions.vkCmdCopyBufferToImage)(
                 buffer,
-                self.upload.handle(),
+                source,
                 self.source.handle(),
                 copied,
                 regions.len() as u32,

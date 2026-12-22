@@ -5,10 +5,10 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr;
 use std::sync::Arc;
 
-use super::codec::{check, copy_frame, new_frame, to_av_frame, upload, vaapi_surfaces};
+use super::codec::{Handle, check, copy_frame, new_frame, to_av_frame, upload, vaapi_surfaces};
 use super::{raw, silence_logs};
+use crate::dma_buf::{DmaBuf, DmaBufPlane};
 use crate::frame::{CpuFrame, CpuFrameRef, PixelFormat};
-use crate::vaapi::{DmaBuf, DmaBufPlane};
 
 /// Copies `frame` to GPU memory with FFmpeg, and shares the result.
 pub fn export_dma_buf(frame: &CpuFrameRef<'_>) -> Result<DmaBuf, String> {
@@ -85,18 +85,11 @@ pub fn read_dma_buf(picture: &DmaBuf) -> Result<CpuFrame, String> {
         layer.planes[i].pitch = plane.stride as isize;
     }
 
-    let (shared, surface, copy) = (new_frame()?, new_frame()?, new_frame()?);
     // SAFETY: all frames are valid. The shared one points to a valid descriptor, which outlives the
     // mapping, because `surface` is dropped first.
     unsafe {
-        let f = &mut *shared.ptr();
-        f.format = raw::AVPixelFormat_AV_PIX_FMT_DRM_PRIME;
-        f.width = size.0 as c_int;
-        f.height = size.1 as c_int;
-        f.data[0] = (&raw mut descriptor).cast();
-        let len = size_of_val(&descriptor);
-        // FFmpeg can only map frames with reference counts.
-        f.buf[0] = raw::av_buffer_create(f.data[0], len, Some(keep), ptr::null_mut(), 0);
+        let shared = to_drm_frame(&mut descriptor, size)?;
+        let (surface, copy) = (new_frame()?, new_frame()?);
         let f = &mut *surface.ptr();
         f.format = raw::AVPixelFormat_AV_PIX_FMT_VAAPI;
         f.hw_frames_ctx = raw::av_buffer_ref(surfaces.ptr());
@@ -110,6 +103,30 @@ pub fn read_dma_buf(picture: &DmaBuf) -> Result<CpuFrame, String> {
         )?;
         Ok(copy_frame(&*copy.ptr())?.frame)
     }
+}
+
+/// Returns a frame that refers to a DMA-BUF.
+///
+/// # Safety
+///
+/// `descriptor` must be valid, and exist as long as the frame and everything it is mapped to.
+pub(super) unsafe fn to_drm_frame(
+    descriptor: &mut raw::AVDRMFrameDescriptor,
+    (width, height): (u32, u32),
+) -> Result<Handle<raw::AVFrame>, String> {
+    let frame = new_frame()?;
+    // SAFETY: the frame is valid and empty. The caller guarantees that the descriptor is.
+    unsafe {
+        let f = &mut *frame.ptr();
+        f.format = raw::AVPixelFormat_AV_PIX_FMT_DRM_PRIME;
+        f.width = width as c_int;
+        f.height = height as c_int;
+        f.data[0] = ptr::from_mut(descriptor).cast();
+        let len = size_of_val(descriptor);
+        // FFmpeg can only map frames with reference counts.
+        f.buf[0] = raw::av_buffer_create(f.data[0], len, Some(keep), ptr::null_mut(), 0);
+    }
+    Ok(frame)
 }
 
 /// Does nothing when a buffer that Rust owns is not used anymore.

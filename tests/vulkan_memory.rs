@@ -27,6 +27,11 @@ fn memory() -> [u64; 2] {
     [cpu.parse().unwrap(), mebibytes * 1024]
 }
 
+/// Returns the number of open files, which include shared pictures.
+fn open_files() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
 #[test]
 #[ignore = "takes a minute"]
 fn memory_usage_does_not_grow() {
@@ -41,6 +46,12 @@ fn memory_usage_does_not_grow() {
         frame.plane_mut(0).fill(value);
         frame
     });
+    let can_share = !device
+        .dma_buf_modifiers(u32::from_le_bytes(*b"NV12"))
+        .is_empty();
+    if !can_share {
+        eprintln!("shared pictures are not checked: no access to /dev/dri/renderD*");
+    }
     for capability in device.encoders() {
         let codec = capability.codec;
         let config = EncoderConfig {
@@ -71,13 +82,22 @@ fn memory_usage_does_not_grow() {
             } else {
                 let images = decoder.decode_to_images(&packet.data, i).unwrap();
                 assert_eq!(images.len(), 1);
+                if can_share {
+                    let shared = images[0].frame.export_dma_buf().unwrap();
+                    // This packet is not decoded, so the next one has to be a keyframe.
+                    if i % 50 == 49 {
+                        encoder.encode_dma_buf(&shared, i).unwrap();
+                        encoder.request_keyframe();
+                    }
+                }
             }
             // Allocators and drivers keep some memory for later. The size is the same as at the end.
             if i == FRAMES / 5 - 1 {
-                start = Some(memory());
+                start = Some((memory(), open_files()));
             }
         }
-        let (start, end) = (start.unwrap(), memory());
+        let ((start, start_files), end) = (start.unwrap(), memory());
+        assert_eq!(open_files(), start_files, "{codec:?}");
         eprintln!("{codec:?}: {start:?} KiB, {end:?} KiB after {FRAMES} frames");
         for (start, end) in start.into_iter().zip(end) {
             assert!(end < start + 16 * 1024, "{codec:?}: {start} to {end} KiB");

@@ -68,7 +68,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - After `Error::MissingReference`, request a keyframe. H.264 and HEVC detect lost packets. AV1 mostly can't, unless the stream has frame ids, so the transport has to report losses.
   - `PackedFrameHeader::positions` tells AV1 hardware encoders which header fields to patch.
 
-### Phase 3 — Linux Hardware Backends (Done for AMD, NVIDIA without zero-copy)
+### Phase 3 — Linux Hardware Backends (Done for AMD and NVIDIA)
 - Build VA-API directly, without crates such as `cros-codecs` or `vk-video`. NVIDIA's driver has no VA-API encoder, so NVIDIA GPUs use Vulkan Video (`src/vulkan`).
 - Bring-up order: H.264 decode → H.264 encode → HEVC → AV1, plus DMA-BUF zero-copy import/export and runtime capability probing.
 - **Decisions:**
@@ -87,6 +87,8 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - All encoders and decoders of a process share one device that is never closed, because `vkDestroyDevice` can hang if another thread that used Vulkan exits at the same time.
   - Encoders use quality level 4, which costs up to twice the time of level 0. It improves scrolling text by up to 3.8 dB, but not camera pictures.
   - H.264 streams with gaps in `frame_num` return `Error::Unsupported`, because the GPU creates the reference lists itself.
+  - `encode_dma_buf` converts pictures with a compute shader (`convert.wgsl`), which reproduces `CpuScaler` bit for bit, so packets are the same as for uploaded pictures. `convert.spv` is checked in, because builds have no dependencies.
+  - `export_dma_buf` copies the picture to a linear NV12 buffer, because the driver can't share the images of the video decoder. The memory is reused after all clones of the `DmaBuf` are gone.
 - **Speed** in ms (GTX 1070, Ryzen 7 2700X, BGRA text). Encoding includes the upload, decoding a copy to the CPU:
 
   | | Convert | Encode H.264 | Encode HEVC | Decode H.264 | Decode HEVC |
@@ -94,15 +96,36 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   | 1080p | 1.2 | 3.6 | 3.3 | 2.1 | 2.1 |
   | 1440p | 2.1 | 6.2 | 5.5 | 3.9 | 4.0 |
   | 4K | 4.5 | 13.9 | 12.4 | 8.8 | 8.9 |
+
+  Shared BGRA pictures, compared with all steps for pictures in CPU memory. Copying a decoded picture to shared memory takes 0.1 ms at 1080p and 0.3 ms at 4K:
+
+  | | `encode` H.264 | `encode_dma_buf` H.264 | `encode` HEVC | `encode_dma_buf` HEVC |
+  |---|---|---|---|---|
+  | 1080p | 4.9 | 4.1 | 4.5 | 3.7 |
+  | 1440p | 8.4 | 6.7 | 7.7 | 5.9 |
+  | 4K | 18.7 | 14.1 | 17.2 | 12.6 |
 - **Behavior of NVIDIA's driver:**
   - Rate control needs `VkVideoEncodeH264RateControlLayerInfoKHR` or its HEVC equivalent, although they are optional. `vkEndCommandBuffer` fails without them.
   - Tuning for ultra low latency is not supported on Pascal, so low latency is used.
   - Only 8 encoders can exist at the same time in all processes. More fail with `VK_ERROR_TOO_MANY_OBJECTS`.
   - The HEVC encoder ignores the minimum QP and spends up to 1.7 kB on each static picture, also when FFmpeg uses it.
-- **Validation:** all tests run without errors under `VK_LAYER_KHRONOS_validation` 1.3.275. Its synchronization checks don't track waiting for timeline semaphores, so they report `WRITE_AFTER_WRITE` for the download buffer and `WRITE_AFTER_READ` for the source of encoders. Both disappear if `vkQueueWaitIdle` is called too.
+- **DMA-BUFs with NVIDIA's driver:**
+  - They need `VK_EXT_external_memory_dma_buf`, which is only available to users who can open `/dev/dri/renderD*`.
+  - For planes that are not at the start of their memory, the reported memory size omits the offset. Allocating that size makes the GPU fault, and binding the memory at the offset shows wrong pixels for some offsets. Only the offset in the layout together with a dedicated allocation of the whole DMA-BUF worked for all layouts, although dedicated allocations should have the reported size.
+  - The stride of tiled layouts is ignored and follows from the width, so images are created with the width of the stride. Linear strides are only right for multiples of 32 bytes. Others are rejected.
+  - GBM chooses the layout `0x0300000000cdb014` if it isn't told which ones are possible, and Vulkan can't import that. Pass it the result of `Device::dma_buf_modifiers`.
+- **Bugs of NVIDIA's driver that affect tests:**
+  - The first call in `libGLX_nvidia.so` initializes the driver without a lock. `vkEnumerateInstanceExtensionProperties` crashes if another thread is in `vkCreateInstance`, which `Device::open` calls. FFmpeg does this when it opens a Vulkan device, and other libraries in the same program may too.
+  - FFmpeg can't open a Vulkan device after the process has used Vulkan for encoding.
+  - About 1 % of FFmpeg's writes to shared pictures are lost, so `ffmpeg_oracle::write_dma_buf` checks and repeats them.
+  - The GPU stopped working for all programs (Xid 32 and 62) while three test processes at once mapped many 4K pictures for the CPU. The probable cause is that the CPU can only access 256 MiB of GPU memory: the kernel reported failed mappings directly before. Never run such tests in parallel.
+- **Validation:** all tests run without real errors, except for one intended deviation, under `VK_LAYER_KHRONOS_validation` 1.3.275. Its synchronization checks don't track waiting for timeline semaphores, so they report `WRITE_AFTER_WRITE` for the download buffer and `WRITE_AFTER_READ` for the source of encoders. Both disappear if `vkQueueWaitIdle` is called too. DMA-BUFs cause three more messages, and two others are about FFmpeg's own images (`dstImage-00177` and `oldLayout-01213`):
+  - `VkMemoryDedicatedAllocateInfo-image-02964`: the size of the allocation is wrong on purpose, see above.
+  - `InvalidImageLayout`: the layer doesn't know the layout of pictures that others have written.
+  - `VkPhysicalDeviceImageFormatInfo2-tiling-parameter`: the layer rejects a value of an extension that can't be enabled yet.
 - **Open:**
   - Only tested on a GeForce GTX 1070 with driver 580.196.11. Newer NVIDIA GPUs and other vendors never ran it.
-  - There is no DMA-BUF import or export, so pictures always pass through the CPU, which also converts them.
+  - DMA-BUFs were only tested with pictures from GBM, not with those of a compositor.
   - AV1 is missing. It needs a newer GPU to test: RTX 30 for decoding, RTX 40 for encoding.
 
 ### Phase 4 — Windows Hardware Backend (Done for AMD)
@@ -140,6 +163,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 - **Decisions:**
   - `software` has the interface of the hardware backends, and `tests/software` runs their tests. Our parsers and DPBs find lost packets, unsupported streams, and too large pictures, and put pictures in output order. The libraries only decode the samples.
   - `openh264-sys2` is used directly, because the `openh264` crate lacks threads, slices, and CABAC, and has more dependencies.
+  - `rav1d` always uses its assembly code. Without it, debug builds can abort because of its own check for overlapping memory accesses.
   - `rav1d` is pinned to a commit after 1.1.0. That release aborts the process when a frame is damaged ([#1497](https://github.com/memorysafety/rav1d/issues/1497)). In a stress test with 280,000 packets, most of them damaged, the commit neither crashed nor hung. Go back to crates.io with the next release.
 - **OpenH264 2.7 problems**, none of which is reported as an error:
   - B-frames are decoded wrongly with temporal direct prediction, and with deblocking of 8x8 transforms, so they are rejected. `entmoot-video` never sends any.
@@ -149,6 +173,5 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - Keyframes have a QP of at most 32. With detailed text, they can be 30 times as large as the average frame. The bitrate is accurate over time.
 - **Speed** at 1080p (Ryzen 5 8600G): H.264 encoding 4.4 ms with 4 slices, H.264 decoding 4.9 ms, and AV1 decoding 1.3 ms.
 - **Open:**
-  - `rav1d` always uses its assembly code. Without it, debug builds can abort because of its own check for overlapping memory accesses.
   - `build.rs` hides the symbols of the software fallbacks on Linux, because FFmpeg would otherwise use them instead of its own dav1d and OpenH264. A program that links both needs `-Wl,--exclude-libs,ALL` too.
   - Not covered without FFmpeg: software AV1 and HEVC encoding, software HEVC decoding, 4:4:4 video, and AV1 on NVIDIA GPUs on Linux.

@@ -5,7 +5,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use super::commands::{Commands, DECODE, NO_ACCESS, transition};
-use super::device::Device;
+use super::device::{Device, QueueKind};
 use super::ffi::*;
 use super::image::{DECODED_LAYOUT, ImageFrame, ImagePool, PooledImage};
 use super::memory::{Buffer, Object};
@@ -230,7 +230,7 @@ impl<P: PartialEq> Session<P> {
         }
         let submissions = (0..MAX_SUBMISSIONS).map(|_| {
             Ok(Submission {
-                commands: Commands::new(device, Operation::Decode)?,
+                commands: Commands::new(device, QueueKind::Decode)?,
                 bitstream: None,
                 images: Vec::new(),
                 parameters: None,
@@ -397,7 +397,7 @@ impl<P: PartialEq> Session<P> {
         // stored in `DECODED_LAYOUT`. The contents of the target are not needed. Everything is
         // kept until the commands were executed, by `submission` and `self`.
         unsafe {
-            submission.commands.run(|recorder| {
+            submission.commands.run(None, |recorder| {
                 // References and the state of the session are written by earlier commands.
                 let prepare = transition(
                     &job.target,

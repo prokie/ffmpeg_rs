@@ -7,6 +7,7 @@
 mod common;
 #[path = "../vaapi/decode.rs"]
 mod decode;
+mod dma_buf;
 #[path = "../vaapi/encode.rs"]
 mod encode;
 #[path = "../vaapi/hardware.rs"]
@@ -17,9 +18,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{DEFAULTS, encode, encode_frames};
 use ffmpeg_rs::bitstream::{h264, nal_units};
-use ffmpeg_rs::ffmpeg_oracle::EncoderOptions;
+use ffmpeg_rs::ffmpeg_oracle::{EncoderOptions, prepare_vulkan};
 use ffmpeg_rs::{Codec, CpuFrame, EncodedPacket, Error, PixelFormat, VideoDecoder};
-use hardware::{nv12_planes, open};
+use hardware::nv12_planes;
 
 /// The hardware API under test, with the names that the tests for VA-API use.
 mod backend {
@@ -43,6 +44,15 @@ const TOO_SMALL: (u32, u32) = (16, 16);
 /// Maximum number of bytes for a picture that doesn't change, long after the first one. NVIDIA's HEVC
 /// encoder keeps improving such pictures, and needs 1.7 kB when FFmpeg uses it.
 const MAX_STATIC_SIZE: usize = 2000;
+
+/// Like [`hardware::open`], but opens FFmpeg's Vulkan device first, which isn't possible later.
+fn open(
+    codec: Codec,
+    capabilities: fn(&backend::Display) -> Vec<backend::Capability>,
+) -> Option<backend::Display> {
+    prepare_vulkan();
+    hardware::open(codec, capabilities)
+}
 
 /// Lets only one codec of one test use encoders. NVIDIA's driver only supports 8 of them at the same
 /// time in all processes.

@@ -27,7 +27,7 @@ impl VideoSession {
         references: u32,
     ) -> Result<Self> {
         let std_header = profile.std_header();
-        let family = device.queue_family(profile.operation)?;
+        let family = device.queue_family(profile.operation.into())?;
         let mut handle = 0;
         let session = profile.with_info(|profile| {
             let info = VkVideoSessionCreateInfoKHR {

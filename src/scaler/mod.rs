@@ -5,6 +5,8 @@ mod filter;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
 
+#[cfg(target_os = "linux")]
+pub(crate) use filter::FilterTable;
 pub use filter::ScaleFilter;
 
 use std::ops::Range;

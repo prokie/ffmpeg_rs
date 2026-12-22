@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
-use super::device::{Device, vk};
+use super::device::{Device, QueueKind, vk};
 use super::ffi::*;
 use super::profile::Profile;
 use crate::error::{Error, Result};
@@ -51,26 +51,28 @@ impl Drop for Object {
 
 /// Allocates memory of the first of the `kinds` of memory that is possible.
 ///
-/// `extension` is null or a valid structure chain for the allocation.
-fn allocate(
+/// # Safety
+///
+/// `extension` must be null or a valid structure chain for the allocation.
+pub(super) unsafe fn allocate(
     device: &Device,
     requirements: &VkMemoryRequirements,
     kinds: &[u32],
-    extension: Option<&VkMemoryDedicatedAllocateInfo>,
+    extension: *const c_void,
 ) -> Result<Object> {
     let memory_type = kinds
         .iter()
         .find_map(|&kind| device.memory_type(requirements.memoryTypeBits, kind))
         .ok_or(Error::NotAvailable("a suitable type of GPU memory"))?;
     let info = VkMemoryAllocateInfo {
-        pNext: extension.map_or(ptr::null(), |extension| ptr::from_ref(extension).cast()),
+        pNext: extension,
         allocationSize: requirements.size,
         memoryTypeIndex: memory_type,
         ..Default::default()
     };
     let mut handle = 0;
-    // SAFETY: the structures are valid, and the handle is written to a local variable. The memory
-    // is freed with the right function.
+    // SAFETY: the structure is valid, and so is the extension according to the caller. The handle is
+    // written to a local variable, and the memory is freed with the right function.
     unsafe {
         vk!(device, vkAllocateMemory(&info, ptr::null(), &mut handle))?;
         Ok(Object::new(device, handle, device.0.functions.vkFreeMemory))
@@ -83,7 +85,86 @@ pub(super) fn allocate_for_session(
     requirements: &VkMemoryRequirements,
 ) -> Result<Object> {
     let kinds = [VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0];
-    allocate(device, requirements, &kinds, None)
+    // SAFETY: there is no extension.
+    unsafe { allocate(device, requirements, &kinds, ptr::null()) }
+}
+
+/// Creates a buffer that has no memory yet, and returns what kind of memory it needs.
+///
+/// # Safety
+///
+/// All pointers in the structure must be valid.
+unsafe fn create_buffer(
+    device: &Device,
+    info: &VkBufferCreateInfo,
+) -> Result<(Object, VkMemoryRequirements)> {
+    let mut handle = 0;
+    let mut requirements = VkMemoryRequirements::default();
+    // SAFETY: the caller guarantees that the structure is valid. The handle and the requirements are
+    // written to local variables. The buffer is destroyed with the right function.
+    unsafe {
+        vk!(device, vkCreateBuffer(info, ptr::null(), &mut handle))?;
+        let buffer = Object::new(device, handle, device.0.functions.vkDestroyBuffer);
+        (device.0.functions.vkGetBufferMemoryRequirements)(
+            device.0.handle,
+            handle,
+            &mut requirements,
+        );
+        Ok((buffer, requirements))
+    }
+}
+
+/// Creates an image that has no memory yet, and returns what kind of memory it needs.
+///
+/// # Safety
+///
+/// All pointers in the structure must be valid.
+pub(super) unsafe fn create_image(
+    device: &Device,
+    info: &VkImageCreateInfo,
+) -> Result<(Object, VkMemoryRequirements)> {
+    let mut handle = 0;
+    let mut requirements = VkMemoryRequirements::default();
+    // SAFETY: the caller guarantees that the structure is valid. The handle and the requirements are
+    // written to local variables. The image is destroyed with the right function.
+    unsafe {
+        vk!(device, vkCreateImage(info, ptr::null(), &mut handle))?;
+        let image = Object::new(device, handle, device.0.functions.vkDestroyImage);
+        (device.0.functions.vkGetImageMemoryRequirements)(
+            device.0.handle,
+            handle,
+            &mut requirements,
+        );
+        Ok((image, requirements))
+    }
+}
+
+/// Gives an image its memory, and creates a view of all of it.
+///
+/// # Safety
+///
+/// `memory` must have been allocated for this image, which must have the format `format`.
+pub(super) unsafe fn bind_image(image: &Object, memory: &Object, format: u32) -> Result<Object> {
+    let device = image.device();
+    let info = VkImageViewCreateInfo {
+        image: image.handle(),
+        viewType: VK_IMAGE_VIEW_TYPE_2D,
+        format,
+        subresourceRange: WHOLE_IMAGE,
+        ..Default::default()
+    };
+    let mut handle = 0;
+    // SAFETY: the caller guarantees that the memory fits. The structure is valid, and the handle is
+    // written to a local variable. The view is destroyed with the right function.
+    unsafe {
+        vk!(
+            device,
+            vkBindImageMemory(image.handle(), memory.handle(), 0)
+        )?;
+        vk!(device, vkCreateImageView(&info, ptr::null(), &mut handle))?;
+        let destroy = device.0.functions.vkDestroyImageView;
+        Ok(Object::new(device, handle, destroy))
+    }
 }
 
 /// Memory that both the CPU and the GPU can access.
@@ -106,39 +187,55 @@ impl Buffer {
         usage: u32,
         size: usize,
     ) -> Result<Self> {
-        let create = |extension: *const c_void| {
-            let info = VkBufferCreateInfo {
-                pNext: extension,
-                size: size as VkDeviceSize,
-                usage,
-                ..Default::default()
-            };
-            let mut handle = 0;
-            // SAFETY: the structure is valid, and the handle is written to a local variable. The
-            // buffer is destroyed with the right function.
-            unsafe {
-                vk!(device, vkCreateBuffer(&info, ptr::null(), &mut handle))?;
-                let destroy = device.0.functions.vkDestroyBuffer;
-                Ok(Object::new(device, handle, destroy))
-            }
-        };
-        let buffer = match profile {
-            Some(profile) => profile.with_list(|list| create(ptr::from_ref(list).cast())),
-            None => create(ptr::null()),
-        }?;
-        let mut requirements = VkMemoryRequirements::default();
-        // SAFETY: the buffer exists.
-        unsafe {
-            (device.0.functions.vkGetBufferMemoryRequirements)(
-                device.0.handle,
-                buffer.handle(),
-                &mut requirements,
-            );
-        }
-        let shared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         // Reading memory that is not cached is very slow.
-        let kinds = [shared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, shared];
-        let memory = allocate(device, &requirements, &kinds, None)?;
+        let kinds = [
+            SHARED_MEMORY | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            SHARED_MEMORY,
+        ];
+        let mut info = VkBufferCreateInfo {
+            size: size as VkDeviceSize,
+            usage,
+            ..Default::default()
+        };
+        // SAFETY: the list of profiles is a valid extension until `with_list` returns.
+        unsafe {
+            match profile {
+                Some(profile) => profile.with_list(|list| {
+                    info.pNext = ptr::from_ref(list).cast();
+                    Self::map(device, &info, &kinds)
+                }),
+                None => Self::map(device, &info, &kinds),
+            }
+        }
+    }
+
+    /// Allocates memory for data that the CPU writes once, and that shaders read often.
+    pub(super) fn for_shaders(device: &Device, size: usize) -> Result<Self> {
+        let info = VkBufferCreateInfo {
+            size: size as VkDeviceSize,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            ..Default::default()
+        };
+        let kinds = [
+            SHARED_MEMORY | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            SHARED_MEMORY,
+        ];
+        // SAFETY: the structure is valid.
+        unsafe { Self::map(device, &info, &kinds) }
+    }
+
+    /// Allocates memory of one of the `kinds`, which must include [`SHARED_MEMORY`].
+    ///
+    /// # Safety
+    ///
+    /// All pointers in `info` must be valid.
+    unsafe fn map(device: &Device, info: &VkBufferCreateInfo, kinds: &[u32]) -> Result<Self> {
+        // SAFETY: the caller guarantees that the structure is valid. The allocation has no
+        // extension.
+        let (buffer, memory) = unsafe {
+            let (buffer, requirements) = create_buffer(device, info)?;
+            (buffer, allocate(device, &requirements, kinds, ptr::null())?)
+        };
         let mut data = ptr::null_mut();
         // SAFETY: the memory was allocated for this buffer, and the CPU can access it. It stays
         // mapped until it is freed.
@@ -159,7 +256,7 @@ impl Buffer {
                 function: "vkMapMemory",
                 message: "no data",
             })?,
-            size,
+            size: info.size as usize,
         })
     }
 
@@ -195,6 +292,129 @@ impl Buffer {
     }
 }
 
+/// The properties of memory that the CPU and the GPU can use without further synchronization.
+const SHARED_MEMORY: u32 =
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+/// Memory that only GPUs access.
+pub(super) struct GpuBuffer {
+    // Dropped before the memory.
+    buffer: Object,
+    memory: Object,
+}
+
+impl GpuBuffer {
+    /// Allocates memory that several queues use.
+    pub(super) fn new(
+        device: &Device,
+        usage: u32,
+        size: usize,
+        queues: &[QueueKind],
+    ) -> Result<Self> {
+        let families = queues.iter().map(|&queue| device.queue_family(queue));
+        let mut families = families.collect::<Result<Vec<_>>>()?;
+        families.sort_unstable();
+        families.dedup();
+        let mut info = VkBufferCreateInfo {
+            size: size as VkDeviceSize,
+            usage,
+            ..Default::default()
+        };
+        if families.len() > 1 {
+            info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            info.queueFamilyIndexCount = families.len() as u32;
+            info.pQueueFamilyIndices = families.as_ptr();
+        }
+        // SAFETY: the list of queue families exists until the end of this function. The allocation
+        // has no extension.
+        unsafe {
+            let (buffer, requirements) = create_buffer(device, &info)?;
+            let kinds = [VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT];
+            Self::bind(
+                buffer,
+                allocate(device, &requirements, &kinds, ptr::null())?,
+            )
+        }
+    }
+
+    /// Allocates memory that can be shared as DMA-BUF.
+    pub(super) fn exportable(device: &Device, usage: u32, size: usize) -> Result<Self> {
+        let handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        let external = VkExternalMemoryBufferCreateInfo {
+            handleTypes: handle_type,
+            ..Default::default()
+        };
+        let info = VkBufferCreateInfo {
+            pNext: ptr::from_ref(&external).cast(),
+            size: size as VkDeviceSize,
+            usage,
+            ..Default::default()
+        };
+        // SAFETY: all structures exist until the end of this function.
+        unsafe {
+            let (buffer, requirements) = create_buffer(device, &info)?;
+            let dedicated = VkMemoryDedicatedAllocateInfo {
+                buffer: buffer.handle(),
+                ..Default::default()
+            };
+            let export = VkExportMemoryAllocateInfo {
+                pNext: ptr::from_ref(&dedicated).cast(),
+                handleTypes: handle_type,
+                ..Default::default()
+            };
+            let kinds = [VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT];
+            let extension = ptr::from_ref(&export).cast();
+            Self::bind(buffer, allocate(device, &requirements, &kinds, extension)?)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `memory` must have been allocated for `buffer`.
+    unsafe fn bind(buffer: Object, memory: Object) -> Result<Self> {
+        let device = buffer.device();
+        // SAFETY: the caller guarantees that the memory fits.
+        unsafe {
+            vk!(
+                device,
+                vkBindBufferMemory(buffer.handle(), memory.handle(), 0)
+            )?;
+        }
+        Ok(Self { buffer, memory })
+    }
+
+    pub(super) fn handle(&self) -> VkBuffer {
+        self.buffer.handle()
+    }
+
+    pub(super) fn memory(&self) -> VkDeviceMemory {
+        self.memory.handle()
+    }
+}
+
+/// Where the planes of an NV12 picture are in a buffer.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BufferLayout {
+    /// The distance between the starts of rows, which is the same for both planes.
+    pub(super) stride: u32,
+    pub(super) chroma_offset: usize,
+    /// The size of both planes.
+    pub(super) len: usize,
+}
+
+impl BufferLayout {
+    /// Returns the layout for a picture whose rows start at multiples of `alignment`.
+    pub(super) fn new((width, height): (u32, u32), alignment: u32) -> Self {
+        let stride = width.next_multiple_of(alignment);
+        let luma = stride as usize * height as usize;
+        Self {
+            stride,
+            chroma_offset: luma,
+            len: luma + luma / 2,
+        }
+    }
+}
+
 /// An NV12 picture in GPU memory.
 pub(super) struct Image {
     // Dropped in this order.
@@ -212,7 +432,7 @@ impl Image {
         usage: u32,
         (width, height): (u32, u32),
     ) -> Result<Self> {
-        let image = profile.with_list(|profiles| {
+        let (image, requirements) = profile.with_list(|profiles| {
             let info = VkImageCreateInfo {
                 pNext: ptr::from_ref(profiles).cast(),
                 imageType: VK_IMAGE_TYPE_2D,
@@ -230,47 +450,20 @@ impl Image {
                 initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
                 ..Default::default()
             };
-            let mut handle = 0;
-            // SAFETY: the structure is valid, and the handle is written to a local variable. The
-            // image is destroyed with the right function.
-            unsafe {
-                vk!(device, vkCreateImage(&info, ptr::null(), &mut handle))?;
-                let destroy = device.0.functions.vkDestroyImage;
-                Ok(Object::new(device, handle, destroy))
-            }
+            // SAFETY: the structures are valid.
+            unsafe { create_image(device, &info) }
         })?;
-        let mut requirements = VkMemoryRequirements::default();
-        // SAFETY: the image exists.
-        unsafe {
-            (device.0.functions.vkGetImageMemoryRequirements)(
-                device.0.handle,
-                image.handle(),
-                &mut requirements,
-            );
-        }
         let dedicated = VkMemoryDedicatedAllocateInfo {
             image: image.handle(),
             ..Default::default()
         };
         let kinds = [VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT];
-        let memory = allocate(device, &requirements, &kinds, Some(&dedicated))?;
-        let view = VkImageViewCreateInfo {
-            image: image.handle(),
-            viewType: VK_IMAGE_VIEW_TYPE_2D,
-            format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-            subresourceRange: WHOLE_IMAGE,
-            ..Default::default()
-        };
-        let mut handle = 0;
-        // SAFETY: the memory was allocated for this image. The structure is valid, and the handle
-        // is written to a local variable. The view is destroyed with the right function.
-        let view = unsafe {
-            vk!(
-                device,
-                vkBindImageMemory(image.handle(), memory.handle(), 0)
-            )?;
-            vk!(device, vkCreateImageView(&view, ptr::null(), &mut handle))?;
-            Object::new(device, handle, device.0.functions.vkDestroyImageView)
+        // SAFETY: the extension is valid, and the memory is allocated for this image.
+        let (memory, view) = unsafe {
+            let extension = ptr::from_ref(&dedicated).cast();
+            let memory = allocate(device, &requirements, &kinds, extension)?;
+            let view = bind_image(&image, &memory, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)?;
+            (memory, view)
         };
         Ok(Self {
             view,
@@ -300,20 +493,13 @@ impl Image {
         }
     }
 
-    /// Returns the number of bytes that the picture needs in a buffer with the layout of
-    /// [`copy_regions`](Self::copy_regions), and the start of the second plane.
-    pub(super) fn buffer_layout((width, height): (u32, u32)) -> (usize, usize) {
-        let luma = width as usize * height as usize;
-        (luma + luma / 2, luma)
-    }
-
-    /// Describes how to copy both planes between the picture and a buffer without gaps between
-    /// rows.
-    pub(super) fn copy_regions(&self) -> [VkBufferImageCopy; 2] {
+    /// Describes how to copy both planes between the picture and a buffer.
+    pub(super) fn copy_regions(&self, layout: &BufferLayout) -> [VkBufferImageCopy; 2] {
         let (width, height) = self.size;
-        let (_, chroma_offset) = Self::buffer_layout(self.size);
-        let region = |offset: usize, aspect, width, height| VkBufferImageCopy {
+        let region = |offset: usize, stride, aspect, width, height| VkBufferImageCopy {
             bufferOffset: offset as VkDeviceSize,
+            // Counts samples instead of bytes.
+            bufferRowLength: stride,
             imageSubresource: VkImageSubresourceLayers {
                 aspectMask: aspect,
                 layerCount: 1,
@@ -327,9 +513,10 @@ impl Image {
             ..Default::default()
         };
         [
-            region(0, VK_IMAGE_ASPECT_PLANE_0_BIT, width, height),
+            region(0, layout.stride, VK_IMAGE_ASPECT_PLANE_0_BIT, width, height),
             region(
-                chroma_offset,
+                layout.chroma_offset,
+                layout.stride / 2,
                 VK_IMAGE_ASPECT_PLANE_1_BIT,
                 width / 2,
                 height / 2,

@@ -1,15 +1,18 @@
-//! Decoded pictures, and copies to CPU memory.
+//! Decoded pictures, and copies to CPU memory and to shared memory.
 
 use std::fmt;
 use std::ops::Deref;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::commands::{COPY_READ, COPY_WRITE, CPU_READ, Commands, DECODE, transition};
-use super::device::{DECODE_USAGE, Device};
+use super::commands::{COPY_READ, COPY_WRITE, CPU_READ, Commands, DECODE, Recorder, transition};
+use super::device::{DECODE_USAGE, Device, QueueKind};
+use super::dma_buf;
 use super::ffi::*;
-use super::memory::{Buffer, Image};
-use super::profile::{Operation, Profile};
+use super::memory::{Buffer, BufferLayout, GpuBuffer, Image};
+use super::profile::Profile;
 use crate::bitstream::CropRect;
+use crate::dma_buf::{DmaBuf, DmaBufPlane, LINEAR, fourcc};
 use crate::error::Result;
 use crate::frame::{CpuFrame, PixelFormat};
 
@@ -21,22 +24,28 @@ pub(super) const DECODED_LAYOUT: u32 = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
 pub(super) struct ImagePool(Arc<PoolState>);
 
 struct PoolState {
+    /// Copies pictures. Dropped first, which waits for the GPU.
+    copy: Mutex<Option<Commands>>,
     device: Device,
     profile: Profile,
     size: (u32, u32),
     free: Mutex<Vec<Image>>,
     /// Used for all copies to CPU memory.
-    download: Mutex<Option<Download>>,
+    download: Mutex<Option<Buffer>>,
+    /// Memory for shared copies that is not in use.
+    free_exports: Mutex<Vec<Export>>,
 }
 
 impl ImagePool {
     pub(super) fn new(device: &Device, profile: Profile, size: (u32, u32)) -> Self {
         Self(Arc::new(PoolState {
+            copy: Mutex::default(),
             device: device.clone(),
             profile,
             size,
             free: Mutex::default(),
             download: Mutex::default(),
+            free_exports: Mutex::default(),
         }))
     }
 
@@ -82,31 +91,33 @@ impl Drop for PooledImage {
     }
 }
 
-/// Copies pictures to CPU memory.
-struct Download {
-    // Dropped before the memory it writes to.
-    commands: Commands,
-    buffer: Buffer,
-}
-
-impl Download {
-    fn new(device: &Device, size: (u32, u32)) -> Result<Self> {
-        let (len, _) = Image::buffer_layout(size);
-        Ok(Self {
-            commands: Commands::new(device, Operation::Decode)?,
-            buffer: Buffer::new(device, None, VK_BUFFER_USAGE_TRANSFER_DST_BIT, len)?,
-        })
-    }
-
-    /// Waits until `image` is decoded, and returns its planes, whose rows have no gaps.
-    fn read(&mut self, image: &Image) -> Result<&[u8]> {
-        let regions = image.copy_regions();
-        // SAFETY: the picture was submitted for decoding before, and is stored in `DECODED_LAYOUT`
-        // by all commands before and after these ones. The buffer has space for all of it. Both
-        // exist until the commands were executed, because of the call to `wait` and the order of
-        // the fields.
+impl PoolState {
+    /// Waits until `image` is decoded, and copies it to `target`. `finish` records what follows the
+    /// copy.
+    ///
+    /// # Safety
+    ///
+    /// The picture must have been submitted for decoding before. `target` must be a buffer with the
+    /// size of `layout` that nothing else uses, and exist as long as `self`. `finish` must only
+    /// record valid commands.
+    unsafe fn copy(
+        &self,
+        image: &Image,
+        target: VkBuffer,
+        layout: &BufferLayout,
+        finish: impl FnOnce(&Recorder<'_>),
+    ) -> Result<()> {
+        let mut commands = lock(&self.copy);
+        let commands = match &mut *commands {
+            Some(commands) => commands,
+            none => none.insert(Commands::new(&self.device, QueueKind::Decode)?),
+        };
+        let regions = image.copy_regions(layout);
+        // SAFETY: the picture is stored in `DECODED_LAYOUT` by all commands before and after these
+        // ones. The caller guarantees the rest. The call to `wait` makes sure that the picture
+        // exists until the commands were executed, unless the GPU doesn't respond.
         unsafe {
-            self.commands.run(|recorder| {
+            commands.run(None, |recorder| {
                 let functions = &recorder.device.0.functions;
                 let copied = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 let before = transition(image, (DECODED_LAYOUT, DECODE), (copied, COPY_READ));
@@ -115,19 +126,40 @@ impl Download {
                     recorder.buffer,
                     image.handle(),
                     copied,
-                    self.buffer.handle(),
+                    target,
                     regions.len() as u32,
                     regions.as_ptr(),
                 );
                 let after = transition(image, (copied, COPY_READ), (DECODED_LAYOUT, DECODE));
-                recorder.barrier(Some((COPY_WRITE, CPU_READ)), &[after]);
+                recorder.barrier(None, &[after]);
+                finish(recorder);
             })?;
         }
-        self.commands.wait()?;
-        // SAFETY: the GPU has finished writing.
-        Ok(unsafe { self.buffer.bytes() })
+        commands.wait()
     }
 }
+
+/// Memory for a copy that other APIs and processes can use.
+struct Export {
+    buffer: GpuBuffer,
+    fd: Arc<OwnedFd>,
+}
+
+/// Memory of a shared copy, which goes back to the pool when it is dropped.
+struct PooledExport {
+    /// Present until this is dropped.
+    export: Option<Export>,
+    pool: ImagePool,
+}
+
+impl Drop for PooledExport {
+    fn drop(&mut self) {
+        lock(&self.pool.0.free_exports).extend(self.export.take());
+    }
+}
+
+/// The distance between rows of shared copies is a multiple of this, which other GPUs may need.
+const EXPORT_ALIGNMENT: u32 = 256;
 
 /// A decoded NV12 picture in GPU memory.
 ///
@@ -184,15 +216,26 @@ impl ImageFrame {
         let (layouts, _) = PixelFormat::Nv12.plane_layouts(width, height)?;
 
         let pool = &self.image.pool.0;
+        let layout = BufferLayout::new(pool.size, 1);
         let mut download = lock(&pool.download);
         let download = match &mut *download {
             Some(download) => download,
-            none => none.insert(Download::new(&pool.device, pool.size)?),
+            none => {
+                let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                none.insert(Buffer::new(&pool.device, None, usage, layout.len)?)
+            }
         };
-        let source = download.read(&self.image)?;
-        let (_, chroma_offset) = Image::buffer_layout(pool.size);
-        let source_stride = pool.size.0 as usize;
-        for (i, plane) in [source, &source[chroma_offset..]].into_iter().enumerate() {
+        // SAFETY: decoders submit pictures before they return them. The buffer has the right size,
+        // is locked, and stays in the pool. The GPU has finished writing to it after the copy.
+        let source = unsafe {
+            pool.copy(&self.image, download.handle(), &layout, |recorder| {
+                recorder.barrier(Some((COPY_WRITE, CPU_READ)), &[]);
+            })?;
+            download.bytes()
+        };
+        let source_stride = layout.stride as usize;
+        let planes = [source, &source[layout.chroma_offset..]];
+        for (i, plane) in planes.into_iter().enumerate() {
             // Both planes have one byte per column, but half of the rows are missing in UV.
             let top = self.crop.top as usize >> i;
             let left = self.crop.left as usize & !i;
@@ -205,5 +248,52 @@ impl ImageFrame {
             }
         }
         Ok(frame)
+    }
+    /// Waits until the picture is decoded, and copies it to memory that other APIs and processes can
+    /// use. The GPU cannot decode to such memory.
+    ///
+    /// The memory is reused when the result and all its clones are dropped.
+    ///
+    /// Returns [`Error::NotAvailable`](crate::Error::NotAvailable) if the driver doesn't support it,
+    /// or if the user has no access to the GPU's device file (`/dev/dri/renderD*`).
+    pub fn export_dma_buf(&self) -> Result<DmaBuf> {
+        let pool = &self.image.pool;
+        let device = &pool.0.device;
+        dma_buf::sharing(device)?;
+        let (width, height) = pool.0.size;
+        let layout = BufferLayout::new((width, height), EXPORT_ALIGNMENT);
+        let free = lock(&pool.0.free_exports).pop();
+        let export = match free {
+            Some(export) => export,
+            None => {
+                let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                let buffer = GpuBuffer::exportable(device, usage, layout.len)?;
+                let fd = Arc::new(dma_buf::export(device, buffer.memory())?);
+                Export { buffer, fd }
+            }
+        };
+        let buffer = export.buffer.handle();
+        let plane = |offset: usize| DmaBufPlane {
+            fd: Arc::clone(&export.fd),
+            offset: offset as u32,
+            stride: layout.stride,
+        };
+        let planes = vec![plane(0), plane(layout.chroma_offset)];
+        let source = PooledExport {
+            export: Some(export),
+            pool: pool.clone(),
+        };
+        // SAFETY: decoders submit pictures before they return them. The buffer has the right size,
+        // is not in the pool, and goes back to it if this fails.
+        unsafe {
+            pool.0.copy(&self.image, buffer, &layout, |recorder| {
+                dma_buf::release_buffer(recorder, QueueKind::Decode, buffer);
+            })?;
+        }
+        Ok(DmaBuf {
+            crop: self.crop,
+            _source: Some(Arc::new(source)),
+            ..DmaBuf::new(width, height, fourcc(b"NV12"), LINEAR, planes)
+        })
     }
 }

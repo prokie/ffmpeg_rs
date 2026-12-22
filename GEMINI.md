@@ -6,18 +6,19 @@ Be concise.
 
 - `src/lib.rs` — public library entry point.
 - `src/codec.rs` — packet and frame types shared by all codecs.
+- `src/dma_buf.rs` — description of pictures in shared memory for `vaapi` and `vulkan`.
 - `src/bitstream/{h264,hevc,av1}/` — header parsers/writers and DPBs. `syntax.rs` defines the `Syntax` trait: each header has one function that both parses and writes it.
 - `src/vaapi/` — hardware encoding/decoding on Linux: `ffi.rs` (hand-written libva bindings), `display.rs`, `surface.rs`, `dma_buf.rs`, `converter.rs` (GPU color conversion), and one file per codec in `encoder/` and `decoder/`.
-- `src/vulkan/` — hardware encoding/decoding of H.264 and HEVC with Vulkan Video, for NVIDIA GPUs on Linux: `ffi.rs` (hand-written Vulkan bindings), `device.rs`, `profile.rs` (capabilities), `memory.rs`, `commands.rs`, `session.rs`, `image.rs` (decoded pictures), `h264.rs` & `hevc.rs` (parameter sets), and one file per codec in `encoder/` and `decoder/`.
+- `src/vulkan/` — hardware encoding/decoding of H.264 and HEVC with Vulkan Video, for NVIDIA GPUs on Linux: `ffi.rs` (hand-written Vulkan bindings), `device.rs`, `profile.rs` (capabilities), `memory.rs`, `commands.rs`, `session.rs`, `image.rs` (decoded pictures), `dma_buf.rs`, `converter.rs` (GPU color conversion with `convert.wgsl`), `h264.rs` & `hevc.rs` (parameter sets), and one file per codec in `encoder/` and `decoder/`. After changing the shader, run `naga src/vulkan/convert.wgsl src/vulkan/convert.spv` (`cargo install naga-cli`).
 - `src/linux.rs` — loading libraries and macros for the bindings of `vaapi` and `vulkan`.
 - `src/d3d11/` — hardware encoding/decoding on Windows: `ffi.rs` (hand-written Direct3D 11, DXVA, and Media Foundation bindings), `device.rs`, `texture.rs`, `shared.rs` (texture sharing), `converter.rs` (GPU color conversion), `decoder/` (D3D11VA, one file per codec), and `encoder/` (Media Foundation transforms).
 - `src/software/` — optional CPU fallbacks: H.264 with OpenH264 (feature `software-h264`) and AV1 decoding with `rav1d` (feature `software-av1`). Our parsers and DPBs check streams before the libraries see them.
 - `src/common.rs` — settings, capabilities, and stream checks shared by `vaapi`, `vulkan`, `d3d11`, and `software`.
-- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for FFmpeg on Linux and Windows (feature `ffmpeg-oracle`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs` and `ffmpeg_oracle/d3d11.rs` share GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
+- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for FFmpeg on Linux and Windows (feature `ffmpeg-oracle`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs`, `ffmpeg_oracle/gbm.rs`, and `ffmpeg_oracle/d3d11.rs` share GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
 - `tests/ffmpeg_compare.rs` — differential comparison tests and pixel/PSNR helpers.
 - `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode with hardware only through `common::encode`, which keeps hardware encoders from running at the same time.
 - `tests/vaapi/` — hardware encoder, decoder, and DMA-BUF tests. They are skipped without a suitable GPU. Broken streams can hang the video engine, so send only a few to the hardware.
-- `tests/vulkan/` — the decoder and encoder tests of `tests/vaapi/` with the Vulkan types. NVIDIA's driver only allows 8 encoders at the same time in all processes, so tests that create encoders call `limit_encoders`.
+- `tests/vulkan/` — the decoder and encoder tests of `tests/vaapi/` with the Vulkan types, and DMA-BUF tests, which are skipped without access to `/dev/dri/renderD*`. Open devices with `crate::open`, because NVIDIA's driver crashes if FFmpeg opens its Vulkan device later. NVIDIA's driver only allows 8 encoders at the same time in all processes, so tests that create encoders call `limit_encoders`.
 - `tests/d3d11/` — the decoder and encoder tests of `tests/vaapi/` with the Direct3D 11 types, and texture sharing tests. Decoders for different codecs must not exist at the same time, because AMD's driver mixes them up. `src/d3d11/decoder/pool.rs` never releases AV1 decoders on AMD for a similar reason.
 - `tests/software/` — the decoder and encoder tests of `tests/vaapi/` with the software fallbacks, and tests for their limits.
 - `tests/vaapi_memory.rs`, `tests/vulkan_memory.rs` & `tests/d3d11_memory.rs` — 10,000-frame leak checks, which only run on request.

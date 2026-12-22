@@ -2,10 +2,9 @@
 
 use std::ptr;
 
-use super::device::{Device, vk};
+use super::device::{Device, QueueKind, SubmissionId, vk};
 use super::ffi::*;
 use super::memory::{Image, Object, WHOLE_IMAGE};
-use super::profile::Operation;
 use crate::error::Result;
 
 /// A list of commands for the GPU, which can be replaced when it was executed.
@@ -14,22 +13,21 @@ use crate::error::Result;
 /// to contain it before those objects, because fields are dropped in order.
 pub(super) struct Commands {
     device: Device,
-    operation: Operation,
     /// Owns the command buffer.
     _pool: Object,
     buffer: VkCommandBuffer,
-    /// Number of the last submission.
-    submission: u64,
+    /// When the commands were executed the last time.
+    submission: SubmissionId,
 }
 
 // SAFETY: command buffers are not bound to a thread, and only `&mut self` gives access to it.
 unsafe impl Send for Commands {}
 
 impl Commands {
-    pub(super) fn new(device: &Device, operation: Operation) -> Result<Self> {
+    pub(super) fn new(device: &Device, queue: QueueKind) -> Result<Self> {
         let info = VkCommandPoolCreateInfo {
             flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queueFamilyIndex: device.queue_family(operation)?,
+            queueFamilyIndex: device.queue_family(queue)?,
             ..Default::default()
         };
         let mut handle = 0;
@@ -49,26 +47,29 @@ impl Commands {
         unsafe { vk!(device, vkAllocateCommandBuffers(&info, &mut buffer)) }?;
         Ok(Self {
             device: device.clone(),
-            operation,
             _pool: pool,
             buffer,
-            submission: 0,
+            submission: SubmissionId { queue, number: 0 },
         })
     }
 
     /// Waits until the GPU has executed the commands.
     pub(super) fn wait(&self) -> Result<()> {
-        self.device.wait(self.operation, self.submission)
+        self.device.wait(self.submission)
     }
 
-    /// Records new commands with `record`, and starts to execute them. Waits for the previous
-    /// commands first.
+    /// Records new commands with `record`, and starts to execute them after the GPU has finished
+    /// `earlier`. Waits for the previous commands first.
     ///
     /// # Safety
     ///
     /// `record` must only record valid commands, and everything they refer to must exist until they
     /// were executed.
-    pub(super) unsafe fn run(&mut self, record: impl FnOnce(&Recorder<'_>)) -> Result<()> {
+    pub(super) unsafe fn run(
+        &mut self,
+        earlier: Option<SubmissionId>,
+        record: impl FnOnce(&Recorder<'_>),
+    ) -> Result<SubmissionId> {
         self.wait()?;
         let functions = &self.device.0.functions;
         let info = VkCommandBufferBeginInfo {
@@ -90,16 +91,17 @@ impl Commands {
                 "vkEndCommandBuffer",
                 (functions.vkEndCommandBuffer)(self.buffer),
             )?;
-            self.submission = self.device.submit(self.operation, self.buffer)?;
+            let queue = self.submission.queue;
+            self.submission = self.device.submit(queue, self.buffer, earlier)?;
         }
-        Ok(())
+        Ok(self.submission)
     }
 }
 
 impl Drop for Commands {
     fn drop(&mut self) {
         // After an error, the GPU doesn't use anything anymore.
-        let _ = self.device.wait_forever(self.operation, self.submission);
+        let _ = self.device.wait_forever(self.submission);
     }
 }
 
@@ -120,6 +122,10 @@ pub(super) const COPY_READ: Access = (
 pub(super) const COPY_WRITE: Access = (
     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
     VK_ACCESS_2_TRANSFER_WRITE_BIT,
+);
+pub(super) const SHADER_READ: Access = (
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    VK_ACCESS_2_SHADER_READ_BIT,
 );
 pub(super) const CPU_READ: Access = (VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 pub(super) const DECODE: Access = (

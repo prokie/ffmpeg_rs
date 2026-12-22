@@ -22,6 +22,8 @@ mod codec;
 mod d3d11;
 #[cfg(target_os = "linux")]
 mod dma_buf;
+#[cfg(target_os = "linux")]
+mod gbm;
 mod trace;
 
 pub use codec::{EncoderOptions, OracleDecoder, OracleEncoder, picture_numbers};
@@ -29,6 +31,8 @@ pub use codec::{EncoderOptions, OracleDecoder, OracleEncoder, picture_numbers};
 pub use d3d11::{export_texture, read_texture};
 #[cfg(target_os = "linux")]
 pub use dma_buf::{export_dma_buf, read_dma_buf};
+#[cfg(target_os = "linux")]
+pub use gbm::{Gbm, prepare_vulkan, read_linear_dma_buf, write_dma_buf, write_dma_buf_with_cpu};
 pub(crate) use trace::record_element;
 pub use trace::{SyntaxElement, capture_log, record_syntax, silence_logs, trace_headers};
 

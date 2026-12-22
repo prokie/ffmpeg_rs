@@ -27,11 +27,17 @@ pub type VkCommandBuffer = *mut c_void;
 pub type VkObject = u64;
 pub type VkBuffer = VkObject;
 pub type VkCommandPool = VkObject;
+pub type VkDescriptorPool = VkObject;
+pub type VkDescriptorSet = VkObject;
+pub type VkDescriptorSetLayout = VkObject;
 pub type VkDeviceMemory = VkObject;
 pub type VkImage = VkObject;
 pub type VkImageView = VkObject;
+pub type VkPipeline = VkObject;
+pub type VkPipelineLayout = VkObject;
 pub type VkQueryPool = VkObject;
 pub type VkSemaphore = VkObject;
+pub type VkShaderModule = VkObject;
 pub type VkVideoSessionKHR = VkObject;
 pub type VkVideoSessionParametersKHR = VkObject;
 
@@ -45,7 +51,11 @@ pub const API_VERSION: u32 = 1 << 22 | 3 << 12;
 pub const VK_TRUE: VkBool32 = 1;
 pub const VK_WHOLE_SIZE: VkDeviceSize = VkDeviceSize::MAX;
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
+/// Other drivers and other GPUs.
+pub const VK_QUEUE_FAMILY_FOREIGN_EXT: u32 = u32::MAX - 2;
 
+pub const VK_QUEUE_GRAPHICS_BIT: u32 = 1;
+pub const VK_QUEUE_COMPUTE_BIT: u32 = 2;
 pub const VK_QUEUE_TRANSFER_BIT: u32 = 4;
 pub const VK_QUEUE_VIDEO_DECODE_BIT_KHR: u32 = 0x20;
 pub const VK_QUEUE_VIDEO_ENCODE_BIT_KHR: u32 = 0x40;
@@ -57,17 +67,29 @@ pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 8;
 
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2;
+pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20;
 pub const VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR: u32 = 0x2000;
 pub const VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR: u32 = 0x8000;
+pub const VK_SHARING_MODE_CONCURRENT: u32 = 1;
+
+pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x200;
+pub const VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT: u32 = 2;
+pub const VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT: u32 = 4;
 
 pub const VK_IMAGE_TYPE_2D: u32 = 1;
 pub const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 pub const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
+pub const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: u32 = 1_000_158_000;
 pub const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
+pub const VK_FORMAT_R8_UNORM: u32 = 9;
+pub const VK_FORMAT_R8G8_UNORM: u32 = 16;
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: u32 = 1_000_156_003;
 
 pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1;
 pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2;
+pub const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 4;
 pub const VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR: u32 = 0x400;
 pub const VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR: u32 = 0x1000;
 pub const VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR: u32 = 0x4000;
@@ -76,8 +98,10 @@ pub const VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR: u32 = 0x8000;
 pub const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
 pub const VK_IMAGE_ASPECT_PLANE_0_BIT: u32 = 0x10;
 pub const VK_IMAGE_ASPECT_PLANE_1_BIT: u32 = 0x20;
+pub const VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT: u32 = 0x80;
 
 pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
 pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
 pub const VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR: u32 = 1_000_024_002;
@@ -85,6 +109,7 @@ pub const VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR: u32 = 1_000_299_001;
 pub const VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR: u32 = 1_000_299_002;
 
 pub const VK_PIPELINE_STAGE_2_NONE: u64 = 0;
+pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: u64 = 0x800;
 pub const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: u64 = 0x1000;
 pub const VK_PIPELINE_STAGE_2_HOST_BIT: u64 = 0x4000;
 pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 0x1_0000;
@@ -92,6 +117,7 @@ pub const VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR: u64 = 0x0400_0000;
 pub const VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR: u64 = 0x0800_0000;
 
 pub const VK_ACCESS_2_NONE: u64 = 0;
+pub const VK_ACCESS_2_SHADER_READ_BIT: u64 = 0x20;
 pub const VK_ACCESS_2_TRANSFER_READ_BIT: u64 = 0x800;
 pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: u64 = 0x1000;
 pub const VK_ACCESS_2_HOST_READ_BIT: u64 = 0x2000;
@@ -103,6 +129,11 @@ pub const VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR: u64 = 0x40_0000_0000;
 pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 1;
 pub const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
+
+pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x20;
+pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+pub const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 
 pub const VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR: u32 = 1_000_299_000;
 pub const VK_QUERY_RESULT_WITH_STATUS_BIT_KHR: u32 = 0x10;
@@ -625,7 +656,7 @@ pub struct VkDependencyInfo {
     pub memoryBarrierCount: u32,
     pub pMemoryBarriers: *const VkMemoryBarrier2,
     pub bufferMemoryBarrierCount: u32,
-    pub pBufferMemoryBarriers: *const c_void,
+    pub pBufferMemoryBarriers: *const VkBufferMemoryBarrier2,
     pub imageMemoryBarrierCount: u32,
     pub pImageMemoryBarriers: *const VkImageMemoryBarrier2,
 }
@@ -662,6 +693,341 @@ pub struct VkSubmitInfo2 {
     pub pCommandBufferInfos: *const VkCommandBufferSubmitInfo,
     pub signalSemaphoreInfoCount: u32,
     pub pSignalSemaphoreInfos: *const VkSemaphoreSubmitInfo,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExternalMemoryBufferCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleTypes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExternalMemoryImageCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleTypes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExportMemoryAllocateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleTypes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkImportMemoryFdInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleType: u32,
+    pub fd: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkMemoryFdPropertiesKHR {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub memoryTypeBits: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkMemoryGetFdInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub memory: VkDeviceMemory,
+    pub handleType: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExternalMemoryProperties {
+    pub externalMemoryFeatures: u32,
+    pub exportFromImportedHandleTypes: u32,
+    pub compatibleHandleTypes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPhysicalDeviceExternalBufferInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub usage: u32,
+    pub handleType: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExternalBufferProperties {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub externalMemoryProperties: VkExternalMemoryProperties,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkFormatProperties {
+    pub linearTilingFeatures: u32,
+    pub optimalTilingFeatures: u32,
+    pub bufferFeatures: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkFormatProperties2 {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub formatProperties: VkFormatProperties,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDrmFormatModifierPropertiesEXT {
+    pub drmFormatModifier: u64,
+    pub drmFormatModifierPlaneCount: u32,
+    pub drmFormatModifierTilingFeatures: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDrmFormatModifierPropertiesListEXT {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub drmFormatModifierCount: u32,
+    pub pDrmFormatModifierProperties: *mut VkDrmFormatModifierPropertiesEXT,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPhysicalDeviceImageFormatInfo2 {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub format: u32,
+    pub type_: u32,
+    pub tiling: u32,
+    pub usage: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPhysicalDeviceExternalImageFormatInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub handleType: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPhysicalDeviceImageDrmFormatModifierInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub drmFormatModifier: u64,
+    pub sharingMode: u32,
+    pub queueFamilyIndexCount: u32,
+    pub pQueueFamilyIndices: *const u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkImageFormatProperties {
+    pub maxExtent: VkExtent3D,
+    pub maxMipLevels: u32,
+    pub maxArrayLayers: u32,
+    pub sampleCounts: u32,
+    pub maxResourceSize: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkImageFormatProperties2 {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub imageFormatProperties: VkImageFormatProperties,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkExternalImageFormatProperties {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub externalMemoryProperties: VkExternalMemoryProperties,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkImageSubresource {
+    pub aspectMask: u32,
+    pub mipLevel: u32,
+    pub arrayLayer: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkSubresourceLayout {
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+    pub rowPitch: VkDeviceSize,
+    pub arrayPitch: VkDeviceSize,
+    pub depthPitch: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub drmFormatModifier: u64,
+    pub drmFormatModifierPlaneCount: u32,
+    pub pPlaneLayouts: *const VkSubresourceLayout,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkBufferMemoryBarrier2 {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub srcStageMask: u64,
+    pub srcAccessMask: u64,
+    pub dstStageMask: u64,
+    pub dstAccessMask: u64,
+    pub srcQueueFamilyIndex: u32,
+    pub dstQueueFamilyIndex: u32,
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkShaderModuleCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub codeSize: usize,
+    pub pCode: *const u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPipelineShaderStageCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub stage: u32,
+    pub module: VkShaderModule,
+    pub pName: *const c_char,
+    pub pSpecializationInfo: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkComputePipelineCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub stage: VkPipelineShaderStageCreateInfo,
+    pub layout: VkPipelineLayout,
+    pub basePipelineHandle: VkPipeline,
+    pub basePipelineIndex: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptorType: u32,
+    pub descriptorCount: u32,
+    pub stageFlags: u32,
+    pub pImmutableSamplers: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorSetLayoutCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub bindingCount: u32,
+    pub pBindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkPipelineLayoutCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub setLayoutCount: u32,
+    pub pSetLayouts: *const VkDescriptorSetLayout,
+    pub pushConstantRangeCount: u32,
+    pub pPushConstantRanges: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorPoolSize {
+    pub type_: u32,
+    pub descriptorCount: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorPoolCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub maxSets: u32,
+    pub poolSizeCount: u32,
+    pub pPoolSizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorSetAllocateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub descriptorPool: VkDescriptorPool,
+    pub descriptorSetCount: u32,
+    pub pSetLayouts: *const VkDescriptorSetLayout,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorImageInfo {
+    pub sampler: VkObject,
+    pub imageView: VkImageView,
+    pub imageLayout: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkDescriptorBufferInfo {
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkWriteDescriptorSet {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub dstSet: VkDescriptorSet,
+    pub dstBinding: u32,
+    pub dstArrayElement: u32,
+    pub descriptorCount: u32,
+    pub descriptorType: u32,
+    pub pImageInfo: *const VkDescriptorImageInfo,
+    pub pBufferInfo: *const VkDescriptorBufferInfo,
+    pub pTexelBufferView: *const c_void,
 }
 
 #[repr(C)]
@@ -2017,6 +2383,31 @@ structures! {
     VkSemaphoreSubmitInfo: 1000314005,
     VkCommandBufferSubmitInfo: 1000314006,
     VkSubmitInfo2: 1000314004,
+    VkExternalMemoryBufferCreateInfo: 1000072000,
+    VkExternalMemoryImageCreateInfo: 1000072001,
+    VkExportMemoryAllocateInfo: 1000072002,
+    VkImportMemoryFdInfoKHR: 1000074000,
+    VkMemoryFdPropertiesKHR: 1000074001,
+    VkMemoryGetFdInfoKHR: 1000074002,
+    VkPhysicalDeviceExternalBufferInfo: 1000071002,
+    VkExternalBufferProperties: 1000071003,
+    VkFormatProperties2: 1000059002,
+    VkDrmFormatModifierPropertiesListEXT: 1000158000,
+    VkPhysicalDeviceImageFormatInfo2: 1000059004,
+    VkPhysicalDeviceExternalImageFormatInfo: 1000071000,
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT: 1000158002,
+    VkImageFormatProperties2: 1000059003,
+    VkExternalImageFormatProperties: 1000071001,
+    VkImageDrmFormatModifierExplicitCreateInfoEXT: 1000158004,
+    VkBufferMemoryBarrier2: 1000314001,
+    VkShaderModuleCreateInfo: 16,
+    VkPipelineShaderStageCreateInfo: 18,
+    VkComputePipelineCreateInfo: 29,
+    VkDescriptorSetLayoutCreateInfo: 32,
+    VkPipelineLayoutCreateInfo: 30,
+    VkDescriptorPoolCreateInfo: 33,
+    VkDescriptorSetAllocateInfo: 34,
+    VkWriteDescriptorSet: 35,
     VkVideoProfileInfoKHR: 1000023000,
     VkVideoProfileListInfoKHR: 1000023013,
     VkVideoCapabilitiesKHR: 1000023001,
@@ -2093,6 +2484,16 @@ zeroed_default!(
     VkImageSubresourceRange,
     VkImageSubresourceLayers,
     VkBufferImageCopy,
+    VkExternalMemoryProperties,
+    VkFormatProperties,
+    VkDrmFormatModifierPropertiesEXT,
+    VkImageFormatProperties,
+    VkImageSubresource,
+    VkSubresourceLayout,
+    VkDescriptorSetLayoutBinding,
+    VkDescriptorPoolSize,
+    VkDescriptorImageInfo,
+    VkDescriptorBufferInfo,
     StdVideoH264SequenceParameterSetVui,
     StdVideoH264ScalingLists,
     StdVideoH264SequenceParameterSet,
@@ -2181,6 +2582,9 @@ functions! {
         vkGetPhysicalDeviceProperties2: (VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
         vkGetPhysicalDeviceMemoryProperties: (VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
         vkGetPhysicalDeviceQueueFamilyProperties2: (VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties2);
+        vkGetPhysicalDeviceFormatProperties2: (VkPhysicalDevice, u32, *mut VkFormatProperties2);
+        vkGetPhysicalDeviceImageFormatProperties2: (VkPhysicalDevice, *const VkPhysicalDeviceImageFormatInfo2, *mut VkImageFormatProperties2) -> VkResult;
+        vkGetPhysicalDeviceExternalBufferProperties: (VkPhysicalDevice, *const VkPhysicalDeviceExternalBufferInfo, *mut VkExternalBufferProperties);
         vkEnumerateDeviceExtensionProperties: (VkPhysicalDevice, *const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult;
         vkGetPhysicalDeviceVideoCapabilitiesKHR: (VkPhysicalDevice, *const VkVideoProfileInfoKHR, *mut VkVideoCapabilitiesKHR) -> VkResult;
         vkGetPhysicalDeviceVideoFormatPropertiesKHR: (VkPhysicalDevice, *const VkPhysicalDeviceVideoFormatInfoKHR, *mut u32, *mut VkVideoFormatPropertiesKHR) -> VkResult;
@@ -2256,6 +2660,38 @@ functions! {
     }
 }
 
+functions! {
+    /// Functions for devices that can share and convert pictures.
+    DmaBufFunctions {
+        vkGetMemoryFdKHR: (VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> VkResult;
+        vkGetMemoryFdPropertiesKHR: (VkDevice, u32, i32, *mut VkMemoryFdPropertiesKHR) -> VkResult;
+        vkGetImageSubresourceLayout: (VkDevice, VkImage, *const VkImageSubresource, *mut VkSubresourceLayout);
+        vkCreateShaderModule: (VkDevice, *const VkShaderModuleCreateInfo, *const c_void, *mut VkShaderModule) -> VkResult;
+        vkDestroyShaderModule: (VkDevice, VkShaderModule, *const c_void);
+        vkCreateDescriptorSetLayout: (VkDevice, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut VkDescriptorSetLayout) -> VkResult;
+        vkDestroyDescriptorSetLayout: (VkDevice, VkDescriptorSetLayout, *const c_void);
+        vkCreatePipelineLayout: (VkDevice, *const VkPipelineLayoutCreateInfo, *const c_void, *mut VkPipelineLayout) -> VkResult;
+        vkDestroyPipelineLayout: (VkDevice, VkPipelineLayout, *const c_void);
+        vkCreateComputePipelines: (VkDevice, VkObject, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut VkPipeline) -> VkResult;
+        vkDestroyPipeline: (VkDevice, VkPipeline, *const c_void);
+        vkCreateDescriptorPool: (VkDevice, *const VkDescriptorPoolCreateInfo, *const c_void, *mut VkDescriptorPool) -> VkResult;
+        vkDestroyDescriptorPool: (VkDevice, VkDescriptorPool, *const c_void);
+        vkAllocateDescriptorSets: (VkDevice, *const VkDescriptorSetAllocateInfo, *mut VkDescriptorSet) -> VkResult;
+        vkUpdateDescriptorSets: (VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+        vkCmdBindPipeline: (VkCommandBuffer, u32, VkPipeline);
+        vkCmdBindDescriptorSets: (VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, *const u32);
+        vkCmdDispatch: (VkCommandBuffer, u32, u32, u32);
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg-oracle"))]
+functions! {
+    /// Functions that only tests need.
+    TestFunctions {
+        vkCmdCopyBuffer: (VkCommandBuffer, VkBuffer, VkBuffer, u32, *const [VkDeviceSize; 3]);
+    }
+}
+
 /// The Vulkan loader, which forwards calls to the drivers.
 pub struct Loader {
     pub get_instance_proc_addr: GetProcAddr,
@@ -2316,6 +2752,7 @@ pub fn check(function: &'static str, result: VkResult) -> Result<()> {
             -1_000_023_004 => "codec not supported for the video profile",
             -1_000_023_005 => "version of the video headers not supported",
             -1_000_072_003 => "invalid external handle",
+            -1_000_158_000 => "memory layout not supported",
             -1_000_299_000 => "invalid parameter sets",
             _ => "unknown error",
         },
@@ -2399,6 +2836,41 @@ mod tests {
             VkSemaphoreSubmitInfo: 48,
             VkCommandBufferSubmitInfo: 32,
             VkSubmitInfo2: 64,
+            VkExternalMemoryBufferCreateInfo: 24,
+            VkExternalMemoryImageCreateInfo: 24,
+            VkExportMemoryAllocateInfo: 24,
+            VkImportMemoryFdInfoKHR: 24,
+            VkMemoryFdPropertiesKHR: 24,
+            VkMemoryGetFdInfoKHR: 32,
+            VkExternalMemoryProperties: 12,
+            VkPhysicalDeviceExternalBufferInfo: 32,
+            VkExternalBufferProperties: 32,
+            VkFormatProperties: 12,
+            VkFormatProperties2: 32,
+            VkDrmFormatModifierPropertiesEXT: 16,
+            VkDrmFormatModifierPropertiesListEXT: 32,
+            VkPhysicalDeviceImageFormatInfo2: 40,
+            VkPhysicalDeviceExternalImageFormatInfo: 24,
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT: 40,
+            VkImageFormatProperties: 32,
+            VkImageFormatProperties2: 48,
+            VkExternalImageFormatProperties: 32,
+            VkImageSubresource: 12,
+            VkSubresourceLayout: 40,
+            VkImageDrmFormatModifierExplicitCreateInfoEXT: 40,
+            VkBufferMemoryBarrier2: 80,
+            VkShaderModuleCreateInfo: 40,
+            VkPipelineShaderStageCreateInfo: 48,
+            VkComputePipelineCreateInfo: 96,
+            VkDescriptorSetLayoutBinding: 24,
+            VkDescriptorSetLayoutCreateInfo: 32,
+            VkPipelineLayoutCreateInfo: 48,
+            VkDescriptorPoolSize: 8,
+            VkDescriptorPoolCreateInfo: 40,
+            VkDescriptorSetAllocateInfo: 40,
+            VkDescriptorImageInfo: 24,
+            VkDescriptorBufferInfo: 24,
+            VkWriteDescriptorSet: 64,
             VkVideoProfileInfoKHR: 32,
             VkVideoProfileListInfoKHR: 32,
             VkVideoCapabilitiesKHR: 336,

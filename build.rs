@@ -127,6 +127,7 @@ fn main() {
         .allowlist_var("AV_BUFFER_FLAG_READONLY")
         .allowlist_var("AV_CODEC_FLAG_LOW_DELAY")
         .allowlist_var("AV_HWFRAME_MAP_READ")
+        .allowlist_var("AV_HWFRAME_MAP_WRITE")
         .allowlist_var("AV_NOPTS_VALUE")
         .allowlist_var("FF_COMPLIANCE_STRICT")
         .allowlist_var("FF_DEBUG_MMCO")

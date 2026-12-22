@@ -7,8 +7,10 @@
 //! The Vulkan loader is opened at runtime, so programs also start on systems without it.
 
 mod commands;
+mod converter;
 mod decoder;
 mod device;
+mod dma_buf;
 mod encoder;
 mod ffi;
 mod h264;
@@ -19,6 +21,7 @@ mod profile;
 mod session;
 
 pub use crate::common::{Capability, DecoderConfig, EncoderConfig, StageTimes};
+pub use crate::dma_buf::{DmaBuf, DmaBufPlane};
 pub use decoder::{DecodedImage, Decoder};
 pub use device::Device;
 pub use encoder::Encoder;
