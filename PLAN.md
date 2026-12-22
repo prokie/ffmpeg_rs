@@ -90,18 +90,20 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - `src/hardware.rs` contains the settings and checks that both backends share, and `tests/d3d11` runs the decoder and encoder tests of `tests/vaapi`.
   - Settings have to be sent before the media types, otherwise AMD's encoders double the bitrate. Starting them without valid types crashes the driver.
   - AMD's encoders pad H.264 and HEVC to the constant bitrate, which is removed. A minimum QP of 12 stops them from refining static pictures forever.
-  - AMD's AV1 transform only starts with multiples of 64x16 pixels and 1920x1080. Other sizes are padded, and the real size is patched into the frame headers as render size, as with VA-API. FFmpeg's `av1_mf` fails for them.
+  - AMD's AV1 transform only starts with multiples of 64x16 pixels and 1920x1080. The media types are accepted for all sizes, and starting the stream then fails with `E_FAIL`. Other sizes are padded, and the real size is patched into the frame headers as render size, as with VA-API. FFmpeg's `av1_mf` fails for them.
   - Decoded pictures are copied on the GPU before they are shared with other devices, because drivers don't have to support sharing decoder textures. On the same device, they are used directly.
   - The video processor converts textures. With smooth pictures, it differs from `CpuScaler` by at most 3 levels in luma. Chroma samples are for the left pixel of each pair (the default of H.264 and HEVC), while `CpuScaler` averages both.
 - **Open:**
   - Only tested on an AMD Radeon 760M with driver 32.0.32031. NVIDIA and Intel GPUs were never used, nor was a system with several GPUs.
   - The smallest size for encoders is 128x128 on AMD.
+  - `Transform::output` expects encoders to allocate the output samples, as AMD's do. Check `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES` for Intel and NVIDIA.
   - AMD's video processor shifts scaled pictures by up to half a pixel, because it doesn't align pixel centers, and enlarges them with a sharper filter. No setting changes that. A shader would be exact on all GPUs.
   - Textures with a keyed mutex, sRGB formats, and HDR are rejected.
 - **Bugs in AMD's driver** (FFmpeg shows the first and the last one as well, the second one was not tried with it):
   - Decoders for different codecs in one process disturb each other if one of them is for AV1: all later pictures of a decoder can be missing without an error or status report. Encoders and other processes are not affected. Tests therefore never use decoders for different codecs at the same time.
-  - Releasing an AV1 decoder can have the same effect on other AV1 decoders, also on those that are created later. The cause is unknown. Locks, flushing, and waiting for the GPU don't help, so AV1 decoders are never released on AMD, but reused for videos of the same size (`src/d3d11/decoder/pool.rs`). Each one keeps up to 37 MB (720p), 49 MB (1080p), or 74 MB (4K) of GPU memory until the process ends.
+  - Releasing an AV1 decoder can have the same effect on other AV1 decoders, also on those that are created later. The cause is unknown. Kept decoders don't affect other codecs: `tests/d3d11/order.rs` checks this, and fails if AV1 decoders are released while the tests in `texture.rs` run at the same time. Locks, flushing, and waiting for the GPU don't help, so AV1 decoders are never released on AMD, but reused for videos of the same size (`src/d3d11/decoder/pool.rs`). Each one keeps up to 37 MB (720p), 49 MB (1080p), or 74 MB (4K) of GPU memory until the process ends.
   - Each H.264 and HEVC encoder leaves three handles open.
+  - The first two were only seen with Adrenalin 26.12.1 (32.0.32031), the only tested version. Users report that videos repeat old frames with it on RDNA 3, and not with 26.11.2. This may be the same bug, so test other versions.
 - **Inaccurate bitrate:** AMD's HEVC encoder exceeds 500 kbit/s by up to 15 % with all settings, so tests allow 25 % (`MAX_BITRATE_RATIO`).
 
 ### Phase 5 — Software Fallbacks & Entmoot Integration

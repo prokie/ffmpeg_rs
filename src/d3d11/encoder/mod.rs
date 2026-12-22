@@ -78,8 +78,9 @@ impl Encoder {
                 && crop.left % 2 == 0
                 && crop.top % 2 == 0
             {
-                let target = (&session.source, 0);
+                let target = (&session.source, 0, (0, 0));
                 texture.copy_region(picture.index(), (crop.left, crop.top), size, target);
+                session.source.repeat_edges(size);
                 times.upload = start.elapsed();
             } else {
                 session.converter(texture.size(), size)?.convert(picture)?;
@@ -206,21 +207,27 @@ impl Session {
             };
             Transform::new(device, &config).map(|transform| (transform, (width, height)))
         };
-        let (transform, coded_size) = match (start(size), config.codec) {
-            (Err(_), Codec::Av1) => start((
-                size.0.next_multiple_of(AV1_ALIGNMENT.0),
-                size.1.next_multiple_of(AV1_ALIGNMENT.1),
-            ))
-            // The message must not contain the other size.
-            .map_err(|error| match error {
-                Error::InvalidDimensions { reason, .. } => Error::InvalidDimensions {
-                    width: size.0,
-                    height: size.1,
-                    reason,
-                },
-                error => error,
-            }),
-            (result, _) => result,
+        let padded_size = (
+            size.0.next_multiple_of(AV1_ALIGNMENT.0),
+            size.1.next_multiple_of(AV1_ALIGNMENT.1),
+        );
+        let (transform, coded_size) = match start(size) {
+            // AMD's encoder accepts the types for all sizes, and then fails to start without giving
+            // a reason.
+            Err(Error::InvalidDimensions { .. } | Error::Driver { .. })
+                if config.codec == Codec::Av1 && padded_size != size =>
+            {
+                // The message must not contain the other size.
+                start(padded_size).map_err(|error| match error {
+                    Error::InvalidDimensions { reason, .. } => Error::InvalidDimensions {
+                        width: size.0,
+                        height: size.1,
+                        reason,
+                    },
+                    error => error,
+                })
+            }
+            result => result,
         }?;
         // The video processor writes to the texture, and encoders read it.
         let bind_flags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;

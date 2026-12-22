@@ -4,14 +4,14 @@ use std::os::windows::io::AsHandle;
 use std::time::Duration;
 
 use ffmpeg_rs::d3d11::{Decoder, DecoderConfig, Device, Encoder, EncoderConfig, SharedTexture};
-use ffmpeg_rs::ffmpeg_oracle::{export_texture, read_texture};
+use ffmpeg_rs::ffmpeg_oracle::{OracleDecoder, export_texture, read_texture};
 use ffmpeg_rs::{
     CpuFrame, CpuScaler, EncodedPacket, Error, PixelFormat, ScalerConfig, VideoEncoder, VideoScaler,
 };
 
 use crate::common::{clip, lock_hardware};
 use crate::encode::{CONFIG, camera_clip, decode_all, encode_all, for_each_codec, psnr};
-use crate::nv12_planes;
+use crate::{nv12_planes, padded};
 
 /// Encodes shared pictures.
 fn encode_shared(encoder: &mut Encoder, pictures: &[SharedTexture]) -> Vec<EncodedPacket> {
@@ -131,6 +131,41 @@ fn shared_pictures_are_encoded_like_uploaded_ones() {
         assert_eq!(encoder.last_stage_times().convert, Duration::ZERO);
         for (actual, expected) in actual.iter().zip(&expected) {
             assert!(actual.data == expected.data);
+        }
+    });
+}
+
+/// AMD's AV1 encoder needs larger pictures. FFmpeg shows the additional part, which must not contain
+/// anything else than the pixels at the edges.
+#[test]
+fn padding_repeats_the_edges() {
+    for_each_codec(|device, config| {
+        for (width, height) in [(1366, 768), (320, 180)] {
+            let config = EncoderConfig {
+                width,
+                height,
+                bitrate: 20_000_000,
+                ..config
+            };
+            let frames = camera_clip(width, height, 3);
+            let mut encoder = Encoder::new(device, config).unwrap();
+            // Only the texture path must overwrite this picture completely.
+            let white = CpuFrame::new(width, height, PixelFormat::Bgra).map(|mut frame| {
+                frame.plane_mut(0).fill(255);
+                frame
+            });
+            encode_all(&mut encoder, &[white.unwrap()], 0);
+            encoder.request_keyframe();
+            let packets = encode_shared(&mut encoder, &share(device, &frames));
+            assert_eq!(encoder.last_stage_times().convert, Duration::ZERO);
+
+            let mut decoder = OracleDecoder::new(config.codec).unwrap();
+            let decoded = decoder.decode_all(&packets).unwrap();
+            let size = (decoded[0].frame.width(), decoded[0].frame.height());
+            let expected = frames.iter().map(|frame| padded(frame, size.0, size.1));
+            let psnr = psnr(&expected.collect::<Vec<_>>(), &decoded);
+            eprintln!("PSNR {:?} {size:?}: {psnr:.2?}", config.codec);
+            assert!(psnr[0] > 35.0 && psnr[1] > 35.0, "{size:?}: {psnr:.2?}");
         }
     });
 }

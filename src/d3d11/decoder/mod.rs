@@ -39,7 +39,8 @@ pub struct DecodedTexture {
 ///
 /// The same happens after releasing an AV1 decoder, so on AMD GPUs the hardware resources of AV1
 /// decoders (about 50 MB for 1920x1080) are kept until the process ends. They are used again for
-/// videos of the same size on the same [`Device`], so use one device for all videos.
+/// videos of the same size on the same [`Device`], so use one device for all videos. These unused
+/// decoders don't affect decoders for other codecs.
 pub struct Decoder {
     codec: Codec,
     decoder: Box<dyn CodecDecoder>,

@@ -247,7 +247,7 @@ impl TextureFrame {
             });
         }
         let crop = self.crop();
-        let target_picture = (&target.texture, target.index);
+        let target_picture = (&target.texture, target.index, (0, 0));
         source.copy_region(
             self.texture().index(),
             (crop.left, crop.top),

@@ -94,14 +94,14 @@ impl Texture {
         &self.device
     }
 
-    /// Copies the part of an NV12 picture with the given position and size to the top left corner
-    /// of another one, which is given with its index. The GPU does this later.
+    /// Copies the part of an NV12 picture with the given position and size to another one, which is
+    /// given with its index and the even position of the copy. The GPU does this later.
     pub(super) fn copy_region(
         &self,
         index: u32,
         (left, top): (u32, u32),
         (width, height): (u32, u32),
-        (target, target_index): (&Self, u32),
+        (target, target_index, (x, y)): (&Self, u32, (u32, u32)),
     ) {
         // Only complete chroma samples can be copied.
         let (left, top) = (left & !1, top & !1);
@@ -114,21 +114,34 @@ impl Texture {
             back: 1,
         };
         // SAFETY: both textures belong to this device. The runtime ignores the call if a region is
-        // out of bounds, or if there is no picture with one of the indices.
+        // out of bounds, or if there is no picture with one of the indices. If the pictures are the
+        // same and the regions overlap, only the copied pixels are undefined.
         unsafe {
             com!(
                 self.device.0.context,
                 CopySubresourceRegion(
                     target.texture.as_raw(),
                     target_index * target.desc.MipLevels,
-                    0,
-                    0,
+                    x,
+                    y,
                     0,
                     self.texture.as_raw(),
                     index * self.desc.MipLevels,
                     &region,
                 )
             );
+        }
+    }
+
+    /// Fills the right and bottom part of an NV12 picture, whose visible part has the given even
+    /// size, by repeating the last two columns and rows. The GPU does this later.
+    pub(super) fn repeat_edges(&self, (width, height): (u32, u32)) {
+        let size = self.size();
+        for x in (width..size.0).step_by(2) {
+            self.copy_region(0, (width - 2, 0), (2, height), (self, 0, (x, 0)));
+        }
+        for y in (height..size.1).step_by(2) {
+            self.copy_region(0, (0, height - 2), (size.0, 2), (self, 0, (0, y)));
         }
     }
 

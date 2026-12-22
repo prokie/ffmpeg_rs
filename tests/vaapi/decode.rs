@@ -1,6 +1,8 @@
 //! Decoder comparisons. Decoding is exactly specified, so all pixels have to be equal.
 
-use ffmpeg_rs::bitstream::{h264, hevc};
+use std::sync::Arc;
+
+use ffmpeg_rs::bitstream::{av1, h264, hevc};
 use ffmpeg_rs::ffmpeg_oracle::{EncoderOptions, OracleDecoder};
 use ffmpeg_rs::{Codec, DecodedFrame, EncodedPacket, Error, PixelFormat, VideoDecoder};
 
@@ -525,5 +527,27 @@ fn oversized_and_unsupported_streams_are_rejected() {
     stream.extend(header.write(&sps, &pps).unwrap().data);
     if let Some(error) = rejected(Codec::Hevc, &stream) {
         assert!(matches!(error, Error::InvalidDimensions { .. }), "{error}");
+    }
+
+    let av1_stream = |size: u32, high_bitdepth: bool| {
+        let mut sequence = av1::SequenceHeader::new(19, size, size).unwrap();
+        sequence.color_config.high_bitdepth = high_bitdepth;
+        let header = av1::FrameHeader {
+            show_frame: true,
+            ..Default::default()
+        };
+        let mut stream = Vec::new();
+        sequence.write(&mut stream).unwrap();
+        let packed = header.write(&Arc::new(sequence), &av1::Dpb::new()).unwrap();
+        stream.extend(packed.data);
+        let tiles = vec![&[0xaa; 20][..]; packed.frame.header.tile_info.tile_count()];
+        packed.frame.write_tile_group(&tiles, &mut stream).unwrap();
+        stream
+    };
+    if let Some(error) = rejected(Codec::Av1, &av1_stream(16_384, false)) {
+        assert!(matches!(error, Error::InvalidDimensions { .. }), "{error}");
+    }
+    if let Some(error) = rejected(Codec::Av1, &av1_stream(128, true)) {
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
     }
 }

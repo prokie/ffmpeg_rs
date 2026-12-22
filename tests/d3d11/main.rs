@@ -11,6 +11,7 @@ mod decode;
 mod encode;
 #[path = "../vaapi/hardware.rs"]
 mod hardware;
+mod order;
 mod texture;
 
 /// AMD's driver loses pictures if decoders for different codecs exist at the same time.
