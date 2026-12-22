@@ -1,162 +1,32 @@
-//! Sharing pictures in GPU memory with other APIs and processes, without copying them.
+//! Sharing surfaces with other APIs and processes, without copying them.
 
-use std::fs::File;
-use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use super::display::{Display, va};
 use super::ffi::*;
-use super::surface::{NV12, Surface, SurfaceFrame, fourcc, integer_attribute, pointer_attribute};
-use crate::bitstream::CropRect;
+use super::surface::{NV12, Surface, SurfaceFrame, integer_attribute, pointer_attribute};
+use crate::dma_buf::{DmaBuf, DmaBufPlane, fourcc, memory_size};
 use crate::error::{Error, Result};
-use crate::frame::{MAX_DIMENSION, PixelFormat};
 
-/// `DRM_FORMAT_MOD_LINEAR`: rows are stored one after the other.
-const LINEAR: u64 = 0;
-
-/// Pixel formats with the DRM name, the VA-API name, and the format that has the same layout.
-/// Alpha channels are ignored.
-const FORMATS: [(u32, u32, PixelFormat); 5] = [
-    (NV12, NV12, PixelFormat::Nv12),
-    (fourcc(b"XR24"), fourcc(b"BGRX"), PixelFormat::Bgra),
-    (fourcc(b"AR24"), fourcc(b"BGRA"), PixelFormat::Bgra),
-    (fourcc(b"XB24"), fourcc(b"RGBX"), PixelFormat::Rgba),
-    (fourcc(b"AB24"), fourcc(b"RGBA"), PixelFormat::Rgba),
+/// DRM names of pixel formats with the VA-API names.
+const VA_FORMATS: [(u32, u32); 5] = [
+    (NV12, NV12),
+    (fourcc(b"XR24"), fourcc(b"BGRX")),
+    (fourcc(b"AR24"), fourcc(b"BGRA")),
+    (fourcc(b"XB24"), fourcc(b"RGBX")),
+    (fourcc(b"AB24"), fourcc(b"RGBA")),
 ];
-
-/// A picture in GPU memory, described like in the Linux DRM subsystem.
-///
-/// Screen capture (PipeWire), compositors (Wayland), Vulkan, and EGL use the same description.
-///
-/// The kernel makes GPU operations wait for earlier ones that write to the picture, except if they
-/// were submitted with explicit synchronization. In that case, wait for them before using the
-/// picture.
-#[derive(Debug, Clone)]
-pub struct DmaBuf {
-    /// Width of the picture in pixels, including cropped columns.
-    pub width: u32,
-    /// Height of the picture in pixels, including cropped rows.
-    pub height: u32,
-    /// The part of the picture that is not visible.
-    pub crop: CropRect,
-    /// Pixel format as a DRM four-character code (`DRM_FORMAT_*`).
-    pub format: u32,
-    /// Memory layout (`DRM_FORMAT_MOD_*`).
-    pub modifier: u64,
-    /// The planes of the format, followed by additional ones that `modifier` may require.
-    pub planes: Vec<DmaBufPlane>,
-    /// Prevents the decoder from reusing the memory.
-    _source: Option<SurfaceFrame>,
-}
-
-/// A plane of a [`DmaBuf`].
-#[derive(Debug, Clone)]
-pub struct DmaBufPlane {
-    /// The memory that contains the plane. Planes in the same memory share the descriptor.
-    pub fd: Arc<OwnedFd>,
-    /// Position of the plane in the memory, in bytes.
-    pub offset: u32,
-    /// Distance between the starts of rows, in bytes.
-    pub stride: u32,
-}
-
-impl DmaBuf {
-    /// Describes a picture without cropping.
-    #[must_use]
-    pub fn new(
-        width: u32,
-        height: u32,
-        format: u32,
-        modifier: u64,
-        planes: Vec<DmaBufPlane>,
-    ) -> Self {
-        Self {
-            width,
-            height,
-            crop: CropRect::default(),
-            format,
-            modifier,
-            planes,
-            _source: None,
-        }
-    }
-
-    /// Returns the size of the visible part of the picture.
-    #[must_use]
-    pub fn visible_size(&self) -> (u32, u32) {
-        self.crop.apply((self.width, self.height))
-    }
-
-    /// Checks the description, and returns the VA-API name of the format.
-    fn validate(&self) -> Result<u32> {
-        let (width, height) = (self.width, self.height);
-        let invalid = |reason| Error::InvalidDimensions {
-            width,
-            height,
-            reason,
-        };
-        let (_, va_format, format) = FORMATS
-            .into_iter()
-            .find(|&(drm_format, ..)| drm_format == self.format)
-            .ok_or(Error::Unsupported("pixel format of a DMA-BUF"))?;
-        if width > MAX_DIMENSION || height > MAX_DIMENSION {
-            return Err(invalid("dimension exceeds MAX_DIMENSION"));
-        }
-        let (visible_width, visible_height) = self.visible_size();
-        if visible_width == 0 || visible_height == 0 {
-            return Err(invalid("nothing is visible"));
-        }
-        let (layouts, expected) = format.plane_layouts(width, height)?;
-        if !(expected..=4).contains(&self.planes.len()) {
-            return Err(Error::InvalidPlaneCount {
-                format,
-                expected,
-                actual: self.planes.len(),
-            });
-        }
-        for (i, plane) in self.planes.iter().enumerate() {
-            let len = memory_size(&plane.fd)?;
-            let mut required = plane.offset as usize + 1;
-            // Only the driver knows where other layouts end.
-            if self.modifier == LINEAR && i < expected {
-                let layout = &layouts[i];
-                let stride = plane.stride as usize;
-                if stride < layout.width_bytes {
-                    return Err(Error::InvalidStride {
-                        plane: i,
-                        stride,
-                        min_stride: layout.width_bytes,
-                    });
-                }
-                let last_row = stride.saturating_mul(layout.height - 1);
-                required = last_row.saturating_add(plane.offset as usize + layout.width_bytes);
-            }
-            if len < required {
-                return Err(Error::BufferTooSmall {
-                    plane: i,
-                    len,
-                    required,
-                });
-            }
-        }
-        Ok(va_format)
-    }
-}
-
-/// Returns the number of bytes that a DMA-BUF consists of.
-fn memory_size(fd: &OwnedFd) -> Result<usize> {
-    let size = fd
-        .try_clone()
-        .and_then(|fd| File::from(fd).seek(SeekFrom::End(0)))
-        .map_err(|_| Error::NotAvailable("the file descriptor is not a DMA-BUF"))?;
-    Ok(size.try_into().unwrap_or(usize::MAX))
-}
 
 impl Surface {
     /// Creates a surface that uses the memory of `picture`.
     pub(super) fn import(display: &Display, picture: &DmaBuf) -> Result<Self> {
-        let format = picture.validate()?;
+        picture.validate()?;
+        let format = VA_FORMATS
+            .into_iter()
+            .find(|&(drm_format, _)| drm_format == picture.format)
+            .map(|(_, va_format)| va_format)
+            .ok_or(Error::Unsupported("pixel format of a DMA-BUF"))?;
         let mut descriptor = VADRMPRIMESurfaceDescriptor {
             fourcc: format,
             width: picture.width,
@@ -259,7 +129,7 @@ impl SurfaceFrame {
             format: layer.drm_format,
             modifier: object.drm_format_modifier,
             planes,
-            _source: Some(self.clone()),
+            _source: Some(Arc::new(self.clone())),
         })
     }
 }

@@ -9,6 +9,8 @@ pub mod codec;
 mod common;
 #[cfg(target_os = "windows")]
 pub mod d3d11;
+#[cfg(target_os = "linux")]
+mod dma_buf;
 pub mod error;
 pub mod frame;
 #[cfg(target_os = "linux")]

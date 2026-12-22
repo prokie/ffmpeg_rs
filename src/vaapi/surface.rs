@@ -9,13 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::display::{Display, Mapping, va};
 use super::ffi::*;
 use crate::bitstream::CropRect;
+use crate::dma_buf::fourcc;
 use crate::error::{Error, Result};
 use crate::frame::{CpuFrame, PixelFormat};
-
-/// Returns a four-character code as used by VA-API and DRM.
-pub(super) const fn fourcc(code: &[u8; 4]) -> u32 {
-    u32::from_le_bytes(*code)
-}
 
 pub(super) const NV12: u32 = fourcc(b"NV12");
 

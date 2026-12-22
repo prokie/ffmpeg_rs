@@ -13,8 +13,8 @@ mod ffi;
 mod surface;
 
 pub use crate::common::{Capability, DecoderConfig, EncoderConfig, StageTimes};
+pub use crate::dma_buf::{DmaBuf, DmaBufPlane};
 pub use decoder::{DecodedSurface, Decoder};
 pub use display::Display;
-pub use dma_buf::{DmaBuf, DmaBufPlane};
 pub use encoder::Encoder;
 pub use surface::SurfaceFrame;

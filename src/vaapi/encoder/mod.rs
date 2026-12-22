@@ -4,11 +4,11 @@ use std::time::Instant;
 
 use super::converter::Converter;
 use super::display::{Buffer, Config, Context, Display, profiles};
-use super::dma_buf::DmaBuf;
 use super::ffi::*;
 use super::surface::{Image, NV12, Surface};
 use crate::codec::{Codec, EncodedPacket, VideoEncoder};
 use crate::common::{BUFFER_DURATION, EncoderConfig, StageTimes, convert};
+use crate::dma_buf::DmaBuf;
 use crate::error::{Error, Result};
 use crate::frame::CpuFrameRef;
 use crate::scaler::{CpuScaler, ScalerConfig};
