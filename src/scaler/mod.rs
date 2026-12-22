@@ -7,17 +7,18 @@ mod simd_x86;
 
 pub use filter::ScaleFilter;
 
+use std::ops::Range;
+
 use crate::error::Result;
 use crate::frame::{ColorRange, ColorSpace, CpuFrameMut, CpuFrameRef, FrameDesc, PixelFormat};
 
 use bt709::{
     nv12_to_yuv420p_uv_row_scalar, rgb_row_to_yuv444_scalar, rgb_row_to_yuyv_scalar,
-    rgb_to_nv12_scalar, rgb_to_yuv420p_scalar, swap_rb_row_scalar, upsample_chroma_2x_h,
-    upsample_chroma_2x_v, upsample_chroma_2x2_row, yuv420p_to_nv12_uv_row_scalar,
-    yuv444_row_to_rgb_scalar, yuv444p_to_nv12_uv_row_scalar, yuv444p_to_yuv420p_uv_row_scalar,
-    yuyv_to_nv12_scalar,
+    rgb_to_nv12_scalar, swap_rb_row_scalar, upsample_chroma_2x_h, upsample_chroma_2x_v,
+    upsample_chroma_2x2_row, yuv420p_to_nv12_uv_row_scalar, yuv444_row_to_rgb_scalar,
+    yuv444p_to_nv12_uv_row_scalar, yuv444p_to_yuv420p_uv_row_scalar, yuyv_to_nv12_scalar,
 };
-use filter::{RingBufferScaler, scale_h_rgba_to_u16_scalar, scale_h_u8_to_u16_scalar};
+use filter::{RingBufferScaler, share_source_rows};
 
 /// Configuration for a [`VideoScaler`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,10 +43,75 @@ pub trait VideoScaler {
 struct CachedScalers {
     src: FrameDesc,
     dst: FrameDesc,
-    y_scaler: Option<RingBufferScaler>,
-    u_scaler: Option<RingBufferScaler>,
-    v_scaler: Option<RingBufferScaler>,
+    /// Set for resizing from RGB to RGB.
     rgba_scaler: Option<RingBufferScaler>,
+    /// Set for all other resizing.
+    planes: Option<PlaneScalers>,
+}
+
+/// Resizes the Y, U, and V planes of a frame in lockstep.
+struct PlaneScalers {
+    use_avx2: bool,
+    y: RingBufferScaler,
+    u: RingBufferScaler,
+    v: RingBufferScaler,
+    /// Holds a source row of each plane, for formats that don't store them separately.
+    rows: [Vec<u8>; 3],
+}
+
+impl PlaneScalers {
+    fn reset(&mut self) {
+        self.y.reset();
+        self.u.reset();
+        self.v.reset();
+    }
+
+    /// Caches the source rows for luma row `y` of the destination.
+    fn load_luma(&mut self, src: &CpuFrameRef<'_>, y: usize) {
+        if src.format().is_rgb() {
+            self.load_rgb(src, self.y.source_rows(y));
+            return;
+        }
+        for sy in self.y.source_rows(y) {
+            if !self.y.contains_row(sy) {
+                let row = extract_y_row(src, sy, &mut self.rows[0]);
+                self.y.store_row(sy, row);
+            }
+        }
+    }
+
+    /// Caches the source rows for chroma row `cy` of the destination.
+    fn load_chroma(&mut self, src: &CpuFrameRef<'_>, cy: usize) {
+        if src.format().is_rgb() {
+            self.load_rgb(src, self.u.source_rows(cy));
+            return;
+        }
+        for sy in self.u.source_rows(cy) {
+            if !self.u.contains_row(sy) {
+                let row = extract_u_plane_row(src, sy, &mut self.rows[1]);
+                self.u.store_row(sy, row);
+                let row = extract_v_plane_row(src, sy, &mut self.rows[2]);
+                self.v.store_row(sy, row);
+            }
+        }
+    }
+
+    /// Converts source rows once for all planes, whichever plane needs them first. This requires
+    /// that the scalers [share](share_source_rows) their source rows.
+    fn load_rgb(&mut self, src: &CpuFrameRef<'_>, rows: Range<usize>) {
+        let is_bgra = src.format() == PixelFormat::Bgra;
+        let (width, stride) = (src.width() as usize, src.stride(0));
+        for sy in rows {
+            if !self.y.contains_row(sy) {
+                let rgb = &src.plane(0)[sy * stride..][..width * 4];
+                let [y, u, v] = &mut self.rows;
+                CpuScaler::rgb_row_to_yuv444(is_bgra, self.use_avx2, rgb, y, u, v);
+                self.y.store_row(sy, y);
+                self.u.store_row(sy, u);
+                self.v.store_row(sy, v);
+            }
+        }
+    }
 }
 
 /// Pure-Rust CPU video color converter and scaler with runtime AVX2 dispatch on x86_64.
@@ -131,9 +197,7 @@ impl CpuScaler {
         let dh = dst.height as usize;
         let is_scaled = sw != dw || sh != dh;
 
-        let mut y_scaler = None;
-        let mut u_scaler = None;
-        let mut v_scaler = None;
+        let mut planes = None;
         let mut rgba_scaler = None;
 
         if is_scaled {
@@ -149,6 +213,7 @@ impl CpuScaler {
                     ry_luma,
                     self.config.filter,
                     4,
+                    self.use_avx2,
                 ));
             } else {
                 let (src_cw, src_ch, src_sx, src_sy) = chroma_dims_and_sub(src.format, sw, sh);
@@ -166,7 +231,7 @@ impl CpuScaler {
                     )
                 };
 
-                y_scaler = Some(RingBufferScaler::new(
+                let mut y = RingBufferScaler::new(
                     sw,
                     sh,
                     dw,
@@ -175,8 +240,9 @@ impl CpuScaler {
                     ry_luma,
                     self.config.filter,
                     1,
-                ));
-                u_scaler = Some(RingBufferScaler::new(
+                    self.use_avx2,
+                );
+                let mut u = RingBufferScaler::new(
                     u_sw,
                     u_sh,
                     dst_cw,
@@ -185,17 +251,19 @@ impl CpuScaler {
                     ry_c,
                     self.config.filter,
                     1,
-                ));
-                v_scaler = Some(RingBufferScaler::new(
-                    u_sw,
-                    u_sh,
-                    dst_cw,
-                    dst_ch,
-                    rx_c,
-                    ry_c,
-                    self.config.filter,
-                    1,
-                ));
+                    self.use_avx2,
+                );
+                let mut v = u.clone();
+                if src.format.is_rgb() {
+                    share_source_rows(&mut y, &mut u, &mut v, dst_sy);
+                }
+                planes = Some(PlaneScalers {
+                    use_avx2: self.use_avx2,
+                    y,
+                    u,
+                    v,
+                    rows: [vec![0; sw], vec![0; u_sw], vec![0; u_sw]],
+                });
             }
         }
 
@@ -218,10 +286,8 @@ impl CpuScaler {
         self.cache = Some(CachedScalers {
             src,
             dst,
-            y_scaler,
-            u_scaler,
-            v_scaler,
             rgba_scaler,
+            planes,
         });
         Ok(())
     }
@@ -298,6 +364,36 @@ impl CpuScaler {
         swap_rb_row_scalar(src, dst);
     }
 
+    /// Converts packed RGB to NV12. The planes are given with their strides.
+    #[inline]
+    fn rgb_to_nv12(
+        use_avx2: bool,
+        is_bgra: bool,
+        (src, src_stride): (&[u8], usize),
+        (y, y_stride): (&mut [u8], usize),
+        (uv, uv_stride): (&mut [u8], usize),
+        (width, height): (usize, usize),
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            let convert = if is_bgra {
+                simd_x86::rgb_to_nv12_avx2::<true>
+            } else {
+                simd_x86::rgb_to_nv12_avx2::<false>
+            };
+            // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")`.
+            unsafe { convert(src, src_stride, y, y_stride, uv, uv_stride, width, height) };
+            return;
+        }
+        let _ = use_avx2;
+        let convert = if is_bgra {
+            rgb_to_nv12_scalar::<true>
+        } else {
+            rgb_to_nv12_scalar::<false>
+        };
+        convert(src, src_stride, y, y_stride, uv, uv_stride, width, height);
+    }
+
     #[inline]
     fn yuv420p_to_nv12_uv_row(use_avx2: bool, u: &[u8], v: &[u8], uv: &mut [u8]) {
         #[cfg(target_arch = "x86_64")]
@@ -347,29 +443,8 @@ impl CpuScaler {
                 let dst_uvs = dst.stride(1);
                 let planes = dst.planes_mut_split();
                 let (dy, rest) = planes.split_at_mut(1);
-                let dst_y = &mut dy[0];
-                let dst_uv = &mut rest[0];
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")`.
-                    unsafe {
-                        if is_bgra {
-                            simd_x86::rgb_to_nv12_avx2::<true>(
-                                s, ss, dst_y, dst_ys, dst_uv, dst_uvs, w, h,
-                            );
-                        } else {
-                            simd_x86::rgb_to_nv12_avx2::<false>(
-                                s, ss, dst_y, dst_ys, dst_uv, dst_uvs, w, h,
-                            );
-                        }
-                    }
-                    return;
-                }
-                if is_bgra {
-                    rgb_to_nv12_scalar::<true>(s, ss, dst_y, dst_ys, dst_uv, dst_uvs, w, h);
-                } else {
-                    rgb_to_nv12_scalar::<false>(s, ss, dst_y, dst_ys, dst_uv, dst_uvs, w, h);
-                }
+                let (y, uv) = ((&mut *dy[0], dst_ys), (&mut *rest[0], dst_uvs));
+                Self::rgb_to_nv12(use_avx2, is_bgra, (s, ss), y, uv, (w, h));
             }
             (PixelFormat::Bgra | PixelFormat::Rgba, PixelFormat::Yuv420p) => {
                 let is_bgra = sf == PixelFormat::Bgra;
@@ -381,10 +456,18 @@ impl CpuScaler {
                 let planes = dst.planes_mut_split();
                 let (p0, rest) = planes.split_at_mut(1);
                 let (p1, p2) = rest.split_at_mut(1);
-                if is_bgra {
-                    rgb_to_yuv420p_scalar::<true>(s, ss, p0[0], ys, p1[0], us, p2[0], vs, w, h);
-                } else {
-                    rgb_to_yuv420p_scalar::<false>(s, ss, p0[0], ys, p1[0], us, p2[0], vs, w, h);
+                let cw = w.div_ceil(2);
+                self.tmp_u.resize(2 * cw, 0);
+                let uv = &mut *self.tmp_u;
+                for cy in 0..h.div_ceil(2) {
+                    let y0 = 2 * cy;
+                    let rows = (h - y0).min(2);
+                    let y = (&mut p0[0][y0 * ys..], ys);
+                    let uv_row = (&mut *uv, 2 * cw);
+                    Self::rgb_to_nv12(use_avx2, is_bgra, (&s[y0 * ss..], ss), y, uv_row, (w, rows));
+                    let u = &mut p1[0][cy * us..][..cw];
+                    let v = &mut p2[0][cy * vs..][..cw];
+                    Self::nv12_to_yuv420p_uv_row(use_avx2, uv, u, v);
                 }
             }
             (PixelFormat::Bgra | PixelFormat::Rgba, PixelFormat::Yuv444p) => {
@@ -577,383 +660,82 @@ impl CpuScaler {
             .as_mut()
             .expect("prepare must run before scale_resized");
 
-        if sf.is_rgb() && df.is_rgb() {
-            let swap_rb = sf != df;
-            let scaler = cache.rgba_scaler.as_mut().expect("rgba_scaler missing");
+        if let Some(scaler) = &mut cache.rgba_scaler {
             scaler.reset();
             let sp = src.plane(0);
             let ss = src.stride(0);
             let ds = dst.stride(0);
             let dp = dst.plane_mut(0);
             for y in 0..dh {
-                let drow = &mut dp[y * ds..y * ds + dw * 4];
-                scaler.produce_rgba_row(y, drow, swap_rb, use_avx2, |sy, ring_row, h_table| {
-                    let srow = &sp[sy * ss..sy * ss + sw * 4];
-                    scale_h_rgba_to_u16_scalar(srow, ring_row, h_table);
-                });
+                for sy in scaler.source_rows(y) {
+                    if !scaler.contains_row(sy) {
+                        scaler.store_row(sy, &sp[sy * ss..sy * ss + sw * 4]);
+                    }
+                }
+                scaler.produce_rgba_row(y, &mut dp[y * ds..y * ds + dw * 4], sf != df);
             }
             return;
         }
 
-        let y_scaler = cache.y_scaler.as_mut().expect("y_scaler missing");
-        let u_scaler = cache.u_scaler.as_mut().expect("u_scaler missing");
-        let v_scaler = cache.v_scaler.as_mut().expect("v_scaler missing");
-        y_scaler.reset();
-        u_scaler.reset();
-        v_scaler.reset();
+        let scalers = cache.planes.as_mut().expect("plane scalers missing");
+        scalers.reset();
+        let (d_cw, d_ch, _, luma_rows) = chroma_dims_and_sub(df, dw, dh);
+        let mut strides = [0; 3];
+        strides[..dst.strides().len()].copy_from_slice(dst.strides());
+        let planes = dst.planes_mut_split();
+        let out_y = &mut self.tmp_out_u1[..dw];
+        let out_u = &mut self.tmp_out_u0[..d_cw];
+        let out_v = &mut self.tmp_out_v0[..d_cw];
 
-        if sf.is_rgb() && !df.is_rgb() {
-            let is_bgra = sf == PixelFormat::Bgra;
-            let sp = src.plane(0);
-            let ss = src.stride(0);
-            let tmp_y = &mut self.tmp_y[..sw];
-            let tmp_u = &mut self.tmp_u[..sw];
-            let tmp_v = &mut self.tmp_v[..sw];
-            let d_cw = dw.div_ceil(2);
-            let d_ch = dh.div_ceil(2);
-            let mut cached_rgb_sy = usize::MAX;
-            let ensure_rgb =
-                |sy: usize, cached: &mut usize, ty: &mut [u8], tu: &mut [u8], tv: &mut [u8]| {
-                    if *cached != sy {
-                        let srow = &sp[sy * ss..sy * ss + sw * 4];
-                        Self::rgb_row_to_yuv444(is_bgra, use_avx2, srow, ty, tu, tv);
-                        *cached = sy;
+        for cy in 0..d_ch {
+            for y in cy * luma_rows..((cy + 1) * luma_rows).min(dh) {
+                scalers.load_luma(src, y);
+                match df {
+                    PixelFormat::Yuyv | PixelFormat::Bgra | PixelFormat::Rgba => {
+                        scalers.y.produce_u8_row(y, out_y);
                     }
-                };
+                    PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::Yuv444p => {
+                        let row = &mut planes[0][y * strides[0]..][..dw];
+                        scalers.y.produce_u8_row(y, row);
+                    }
+                }
+            }
 
+            scalers.load_chroma(src, cy);
             match df {
+                PixelFormat::Yuv420p | PixelFormat::Yuv444p => {
+                    let row = &mut planes[1][cy * strides[1]..][..d_cw];
+                    scalers.u.produce_u8_row(cy, row);
+                    let row = &mut planes[2][cy * strides[2]..][..d_cw];
+                    scalers.v.produce_u8_row(cy, row);
+                }
                 PixelFormat::Nv12 => {
-                    let dys = dst.stride(0);
-                    let duvs = dst.stride(1);
-                    let planes = dst.planes_mut_split();
-                    let (dy_slice, rest) = planes.split_at_mut(1);
-                    let dy = &mut dy_slice[0];
-                    let duv = &mut rest[0];
-                    let out_u = &mut self.tmp_out_u0[..d_cw];
-                    let out_v = &mut self.tmp_out_v0[..d_cw];
-                    for cy in 0..d_ch {
-                        let y0 = cy * 2;
-                        y_scaler.produce_u8_row(
-                            y0,
-                            &mut dy[y0 * dys..y0 * dys + dw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                            },
-                        );
-                        let y1 = y0 + 1;
-                        if y1 < dh {
-                            y_scaler.produce_u8_row(
-                                y1,
-                                &mut dy[y1 * dys..y1 * dys + dw],
-                                use_avx2,
-                                |sy, ring_row, h_table| {
-                                    ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                    scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                                },
-                            );
-                        }
-                        u_scaler.produce_u8_row(cy, out_u, use_avx2, |sy, ring_row, h_table| {
-                            ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                            scale_h_u8_to_u16_scalar(tmp_u, ring_row, h_table);
-                        });
-                        v_scaler.produce_u8_row(cy, out_v, use_avx2, |sy, ring_row, h_table| {
-                            ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                            scale_h_u8_to_u16_scalar(tmp_v, ring_row, h_table);
-                        });
-                        Self::yuv420p_to_nv12_uv_row(
-                            use_avx2,
-                            out_u,
-                            out_v,
-                            &mut duv[cy * duvs..cy * duvs + d_cw * 2],
-                        );
-                    }
-                }
-                PixelFormat::Yuv420p => {
-                    let dys = dst.stride(0);
-                    let us = dst.stride(1);
-                    let vs = dst.stride(2);
-                    let planes = dst.planes_mut_split();
-                    let (dy_slice, rest) = planes.split_at_mut(1);
-                    let (du, dv) = rest.split_at_mut(1);
-                    let dy = &mut dy_slice[0];
-                    for cy in 0..d_ch {
-                        let y0 = cy * 2;
-                        y_scaler.produce_u8_row(
-                            y0,
-                            &mut dy[y0 * dys..y0 * dys + dw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                            },
-                        );
-                        let y1 = y0 + 1;
-                        if y1 < dh {
-                            y_scaler.produce_u8_row(
-                                y1,
-                                &mut dy[y1 * dys..y1 * dys + dw],
-                                use_avx2,
-                                |sy, ring_row, h_table| {
-                                    ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                    scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                                },
-                            );
-                        }
-                        u_scaler.produce_u8_row(
-                            cy,
-                            &mut du[0][cy * us..cy * us + d_cw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_u, ring_row, h_table);
-                            },
-                        );
-                        v_scaler.produce_u8_row(
-                            cy,
-                            &mut dv[0][cy * vs..cy * vs + d_cw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_v, ring_row, h_table);
-                            },
-                        );
-                    }
-                }
-                PixelFormat::Yuv444p => {
-                    let dys = dst.stride(0);
-                    let us = dst.stride(1);
-                    let vs = dst.stride(2);
-                    let planes = dst.planes_mut_split();
-                    let (dy_slice, rest) = planes.split_at_mut(1);
-                    let (du, dv) = rest.split_at_mut(1);
-                    let dy = &mut dy_slice[0];
-                    for y in 0..dh {
-                        y_scaler.produce_u8_row(
-                            y,
-                            &mut dy[y * dys..y * dys + dw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                            },
-                        );
-                        u_scaler.produce_u8_row(
-                            y,
-                            &mut du[0][y * us..y * us + dw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_u, ring_row, h_table);
-                            },
-                        );
-                        v_scaler.produce_u8_row(
-                            y,
-                            &mut dv[0][y * vs..y * vs + dw],
-                            use_avx2,
-                            |sy, ring_row, h_table| {
-                                ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                                scale_h_u8_to_u16_scalar(tmp_v, ring_row, h_table);
-                            },
-                        );
-                    }
+                    scalers.u.produce_u8_row(cy, out_u);
+                    scalers.v.produce_u8_row(cy, out_v);
+                    let row = &mut planes[1][cy * strides[1]..][..d_cw * 2];
+                    Self::yuv420p_to_nv12_uv_row(use_avx2, out_u, out_v, row);
                 }
                 PixelFormat::Yuyv => {
-                    let ds = dst.stride(0);
-                    let dp = dst.plane_mut(0);
-                    let out_y = &mut self.tmp_out_u1[..dw];
-                    let out_u = &mut self.tmp_out_u0[..d_cw];
-                    let out_v = &mut self.tmp_out_v0[..d_cw];
-                    for y in 0..dh {
-                        y_scaler.produce_u8_row(y, out_y, use_avx2, |sy, ring_row, h_table| {
-                            ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                            scale_h_u8_to_u16_scalar(tmp_y, ring_row, h_table);
-                        });
-                        u_scaler.produce_u8_row(y, out_u, use_avx2, |sy, ring_row, h_table| {
-                            ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                            scale_h_u8_to_u16_scalar(tmp_u, ring_row, h_table);
-                        });
-                        v_scaler.produce_u8_row(y, out_v, use_avx2, |sy, ring_row, h_table| {
-                            ensure_rgb(sy, &mut cached_rgb_sy, tmp_y, tmp_u, tmp_v);
-                            scale_h_u8_to_u16_scalar(tmp_v, ring_row, h_table);
-                        });
-                        let drow = &mut dp[y * ds..y * ds + dw * 2];
-                        for cx in 0..d_cw {
-                            drow[cx * 4] = out_y[cx * 2];
-                            drow[cx * 4 + 1] = out_u[cx];
-                            drow[cx * 4 + 2] = out_y[cx * 2 + 1];
-                            drow[cx * 4 + 3] = out_v[cx];
-                        }
+                    scalers.u.produce_u8_row(cy, out_u);
+                    scalers.v.produce_u8_row(cy, out_v);
+                    let row = &mut planes[0][cy * strides[0]..][..dw * 2];
+                    for (cx, pair) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        pair.copy_from_slice(&[
+                            out_y[cx * 2],
+                            out_u[cx],
+                            out_y[cx * 2 + 1],
+                            out_v[cx],
+                        ]);
                     }
                 }
-                _ => unreachable!(),
-            }
-            return;
-        }
-
-        if !sf.is_rgb() && df.is_rgb() {
-            let is_bgra = df == PixelFormat::Bgra;
-            let ds = dst.stride(0);
-            let dp = dst.plane_mut(0);
-            let out_y = &mut self.tmp_y[..dw];
-            let out_u = &mut self.tmp_out_u0[..dw];
-            let out_v = &mut self.tmp_out_v0[..dw];
-            let src_y_tmp = &mut self.tmp_u_b[..sw];
-            let src_cw = sw.div_ceil(2);
-            let src_u_tmp = &mut self.tmp_u_half0[..src_cw];
-            let src_v_tmp = &mut self.tmp_v_half0[..src_cw];
-
-            for y in 0..dh {
-                y_scaler.produce_u8_row(y, out_y, use_avx2, |sy, ring_row, h_table| {
-                    let srow = extract_y_row(src, sy, src_y_tmp);
-                    scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                });
-                u_scaler.produce_u8_row(y, out_u, use_avx2, |sy, ring_row, h_table| {
-                    let srow = extract_u_plane_row(src, sy, src_u_tmp);
-                    scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                });
-                v_scaler.produce_u8_row(y, out_v, use_avx2, |sy, ring_row, h_table| {
-                    let srow = extract_v_plane_row(src, sy, src_v_tmp);
-                    scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                });
-                let drow = &mut dp[y * ds..y * ds + dw * 4];
-                Self::yuv444_row_to_rgb(is_bgra, use_avx2, out_y, out_u, out_v, drow);
-            }
-            return;
-        }
-
-        // YUV -> YUV scaled.
-        let src_y_tmp = &mut self.tmp_y[..sw];
-        let src_cw = sw.div_ceil(2);
-        let src_u_tmp = &mut self.tmp_u_half0[..src_cw];
-        let src_v_tmp = &mut self.tmp_v_half0[..src_cw];
-        let d_cw = dw.div_ceil(2);
-        let d_ch = dh.div_ceil(2);
-
-        if df == PixelFormat::Yuyv {
-            let ds = dst.stride(0);
-            let dp = dst.plane_mut(0);
-            let out_y = &mut self.tmp_out_u1[..dw];
-            for y in 0..dh {
-                y_scaler.produce_u8_row(y, out_y, use_avx2, |sy, ring_row, h_table| {
-                    let srow = extract_y_row(src, sy, src_y_tmp);
-                    scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                });
-                let drow = &mut dp[y * ds..y * ds + dw * 2];
-                for x in 0..dw {
-                    drow[x * 2] = out_y[x];
+                PixelFormat::Bgra | PixelFormat::Rgba => {
+                    scalers.u.produce_u8_row(cy, out_u);
+                    scalers.v.produce_u8_row(cy, out_v);
+                    let row = &mut planes[0][cy * strides[0]..][..dw * 4];
+                    let is_bgra = df == PixelFormat::Bgra;
+                    Self::yuv444_row_to_rgb(is_bgra, use_avx2, out_y, out_u, out_v, row);
                 }
             }
-        } else {
-            for y in 0..dh {
-                let drow = dst_y_row_mut(dst, y, dw);
-                y_scaler.produce_u8_row(y, drow, use_avx2, |sy, ring_row, h_table| {
-                    let srow = extract_y_row(src, sy, src_y_tmp);
-                    scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                });
-            }
-        }
-
-        match df {
-            PixelFormat::Nv12 => {
-                let dst_uvs = dst.stride(1);
-                let dst_uv = dst.plane_mut(1);
-                let out_u = &mut self.tmp_out_u0[..d_cw];
-                let out_v = &mut self.tmp_out_v0[..d_cw];
-                for cy in 0..d_ch {
-                    u_scaler.produce_u8_row(cy, out_u, use_avx2, |sy, ring_row, h_table| {
-                        let srow = extract_u_plane_row(src, sy, src_u_tmp);
-                        scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                    });
-                    v_scaler.produce_u8_row(cy, out_v, use_avx2, |sy, ring_row, h_table| {
-                        let srow = extract_v_plane_row(src, sy, src_v_tmp);
-                        scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                    });
-                    Self::yuv420p_to_nv12_uv_row(
-                        use_avx2,
-                        out_u,
-                        out_v,
-                        &mut dst_uv[cy * dst_uvs..cy * dst_uvs + d_cw * 2],
-                    );
-                }
-            }
-            PixelFormat::Yuv420p => {
-                let us = dst.stride(1);
-                let vs = dst.stride(2);
-                let planes = dst.planes_mut_split();
-                let (_, rest) = planes.split_at_mut(1);
-                let (du, dv) = rest.split_at_mut(1);
-                for cy in 0..d_ch {
-                    u_scaler.produce_u8_row(
-                        cy,
-                        &mut du[0][cy * us..cy * us + d_cw],
-                        use_avx2,
-                        |sy, ring_row, h_table| {
-                            let srow = extract_u_plane_row(src, sy, src_u_tmp);
-                            scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                        },
-                    );
-                    v_scaler.produce_u8_row(
-                        cy,
-                        &mut dv[0][cy * vs..cy * vs + d_cw],
-                        use_avx2,
-                        |sy, ring_row, h_table| {
-                            let srow = extract_v_plane_row(src, sy, src_v_tmp);
-                            scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                        },
-                    );
-                }
-            }
-            PixelFormat::Yuv444p => {
-                let us = dst.stride(1);
-                let vs = dst.stride(2);
-                let planes = dst.planes_mut_split();
-                let (_, rest) = planes.split_at_mut(1);
-                let (du, dv) = rest.split_at_mut(1);
-                for y in 0..dh {
-                    u_scaler.produce_u8_row(
-                        y,
-                        &mut du[0][y * us..y * us + dw],
-                        use_avx2,
-                        |sy, ring_row, h_table| {
-                            let srow = extract_u_plane_row(src, sy, src_u_tmp);
-                            scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                        },
-                    );
-                    v_scaler.produce_u8_row(
-                        y,
-                        &mut dv[0][y * vs..y * vs + dw],
-                        use_avx2,
-                        |sy, ring_row, h_table| {
-                            let srow = extract_v_plane_row(src, sy, src_v_tmp);
-                            scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                        },
-                    );
-                }
-            }
-            PixelFormat::Yuyv => {
-                let ds = dst.stride(0);
-                let dp = dst.plane_mut(0);
-                let out_u = &mut self.tmp_out_u0[..d_cw];
-                let out_v = &mut self.tmp_out_v0[..d_cw];
-                for y in 0..dh {
-                    u_scaler.produce_u8_row(y, out_u, use_avx2, |sy, ring_row, h_table| {
-                        let srow = extract_u_plane_row(src, sy, src_u_tmp);
-                        scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                    });
-                    v_scaler.produce_u8_row(y, out_v, use_avx2, |sy, ring_row, h_table| {
-                        let srow = extract_v_plane_row(src, sy, src_v_tmp);
-                        scale_h_u8_to_u16_scalar(srow, ring_row, h_table);
-                    });
-                    let drow = &mut dp[y * ds..y * ds + dw * 2];
-                    for cx in 0..d_cw {
-                        drow[cx * 4 + 1] = out_u[cx];
-                        drow[cx * 4 + 3] = out_v[cx];
-                    }
-                }
-            }
-            _ => unreachable!(),
         }
     }
 }
@@ -1522,6 +1304,52 @@ mod tests {
                 .unwrap();
             for p in 0..a.plane_count() {
                 assert_eq!(a.plane(p), b.plane(p), "scaled mismatch {w}x{h} p{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_resizing_matches_scalar_bit_for_bit() {
+        use PixelFormat::{Bgra, Nv12, Rgba, Yuv420p, Yuv444p, Yuyv};
+        // The narrow sizes don't fit the AVX2 filter, and the wide ones use 1 to 5 blocks of it.
+        let sizes = [(2, 2), (6, 18), (34, 6), (66, 38), (98, 34), (320, 18)];
+        let mut x = 0x2545_f491u32;
+        for filter in [ScaleFilter::Bilinear, ScaleFilter::FastBilinear] {
+            let config = ScalerConfig {
+                filter,
+                ..ScalerConfig::default()
+            };
+            let mut detected = CpuScaler::new(config);
+            let mut scalar = CpuScaler {
+                use_avx2: false,
+                ..CpuScaler::new(config)
+            };
+            for src_format in [Bgra, Rgba, Nv12, Yuv420p, Yuv444p, Yuyv] {
+                for (sw, sh) in sizes {
+                    let mut src = CpuFrame::new(sw, sh, src_format).unwrap();
+                    for p in 0..src.plane_count() {
+                        for byte in src.plane_mut(p) {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            *byte = x as u8;
+                        }
+                    }
+                    for dst_format in [Bgra, Rgba, Nv12, Yuv420p, Yuv444p, Yuyv] {
+                        for (dw, dh) in sizes {
+                            let mut a = CpuFrame::new(dw, dh, dst_format).unwrap();
+                            let mut b = a.clone();
+                            detected.scale(&src.as_ref(), &mut a.as_mut()).unwrap();
+                            scalar.scale(&src.as_ref(), &mut b.as_mut()).unwrap();
+                            for p in 0..a.plane_count() {
+                                assert!(
+                                    a.plane(p) == b.plane(p),
+                                    "{src_format:?} {sw}x{sh} -> {dst_format:?} {dw}x{dh} p{p}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-//! What the hardware encoders and decoders of all operating systems have in common.
+//! What the encoders and decoders of all operating systems and libraries have in common.
 
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ pub(crate) const MAX_KEYFRAME_INTERVAL: u32 = 1 << 24;
 /// miss the bitrate by up to 50 % for values between 150 and 500.
 pub(crate) const BUFFER_DURATION: u32 = 100;
 
-/// A codec that the hardware can encode or decode.
+/// A codec that can be encoded or decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capability {
     /// The codec.
@@ -29,7 +29,23 @@ pub struct Capability {
     pub max_height: u32,
 }
 
-/// Settings of a hardware decoder.
+#[cfg(any(feature = "software-av1", feature = "software-h264"))]
+impl Capability {
+    /// Returns an error for pictures that are too large. Pictures in portrait format can have the
+    /// same number of pixels.
+    pub(crate) fn check_size(&self, width: u32, height: u32) -> Result<()> {
+        if width.max(height) > self.max_width || width.min(height) > self.max_height {
+            return Err(Error::InvalidDimensions {
+                width,
+                height,
+                reason: "larger than the software encoder or decoder supports",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Settings of a decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecoderConfig {
     /// The codec of the packets.
@@ -39,7 +55,7 @@ pub struct DecoderConfig {
     pub low_delay: bool,
 }
 
-/// Settings of a hardware encoder.
+/// Settings of an encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
     /// The codec of the packets.
@@ -138,7 +154,7 @@ pub(crate) fn convert(
     Ok(())
 }
 
-/// Returns an error for H.264 streams that hardware decoders do not support.
+/// Returns an error for H.264 streams that the decoders do not support.
 pub(crate) fn check_h264(sps: &h264::Sps) -> Result<()> {
     if sps.chroma_format_idc != 1 {
         return Err(Error::Unsupported("H.264 chroma formats except 4:2:0"));
@@ -152,7 +168,7 @@ pub(crate) fn check_h264(sps: &h264::Sps) -> Result<()> {
     Ok(())
 }
 
-/// Returns an error for HEVC streams that hardware decoders do not support.
+/// Returns an error for HEVC streams that the decoders do not support.
 pub(crate) fn check_hevc(sps: &hevc::Sps, pps: &hevc::Pps) -> Result<()> {
     if sps.chroma_format_idc != 1 {
         return Err(Error::Unsupported("HEVC chroma formats except 4:2:0"));
@@ -172,7 +188,7 @@ pub(crate) fn check_hevc(sps: &hevc::Sps, pps: &hevc::Pps) -> Result<()> {
     Ok(())
 }
 
-/// Returns an error for AV1 streams that hardware decoders do not support.
+/// Returns an error for AV1 streams that the decoders do not support.
 pub(crate) fn check_av1(sequence: &SequenceHeader) -> Result<()> {
     let color = &sequence.color_config;
     if color.mono_chrome || !color.subsampling_x || !color.subsampling_y {
@@ -190,22 +206,28 @@ pub(crate) fn av1_picture_size(sequence: &SequenceHeader) -> (u32, u32) {
     (width.next_multiple_of(8), height.next_multiple_of(8))
 }
 
-/// Returns the part of a picture in GPU memory to remove, so that the visible picture is left.
+/// Returns the size of the visible part of a frame, which starts at the top left.
 ///
 /// Encoders that can only code multiples of a block size pad the picture, and store its real size
 /// as render size. If the difference is larger, the render size is meant for scaling.
-pub(crate) fn av1_crop(header: &FrameHeader, surface: (u32, u32)) -> CropRect {
+pub(crate) fn av1_visible_size(frame: (u32, u32), render: (u32, u32)) -> (u32, u32) {
     /// Size of a superblock.
     const MAX_PADDING: u32 = 64;
-    let size = &header.size;
-    let frame = (size.upscaled_width, size.frame_height);
-    let render = (size.render_width, size.render_height);
     let is_padded = |frame: u32, render: u32| render <= frame && frame - render < MAX_PADDING;
-    let visible = if is_padded(frame.0, render.0) && is_padded(frame.1, render.1) {
+    if is_padded(frame.0, render.0) && is_padded(frame.1, render.1) {
         render
     } else {
         frame
-    };
+    }
+}
+
+/// Returns the part of a picture in GPU memory to remove, so that the visible picture is left.
+pub(crate) fn av1_crop(header: &FrameHeader, surface: (u32, u32)) -> CropRect {
+    let size = &header.size;
+    let visible = av1_visible_size(
+        (size.upscaled_width, size.frame_height),
+        (size.render_width, size.render_height),
+    );
     CropRect {
         right: surface.0.saturating_sub(visible.0),
         bottom: surface.1.saturating_sub(visible.1),

@@ -8,13 +8,26 @@ rust-version = "1.100.1"
 default = []
 # Links system FFmpeg (libavcodec, libavutil, libswscale) on Linux and Windows as a test reference oracle.
 ffmpeg-oracle = []
+# Decodes AV1 on the CPU. Building it for x86 requires NASM in `PATH`.
+software-av1 = ["dep:rav1d"]
+# Encodes and decodes H.264 on the CPU. Building it requires a C++ compiler, and NASM for good speed.
+software-h264 = ["dep:openh264-sys2"]
 
 [dependencies]
+openh264-sys2 = { version = "0.9.10", default-features = false, features = [
+    "source",
+], optional = true }
+# Version 1.1.0 aborts the process if a frame is damaged, and there is no later release yet.
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "1cdd04065421c51acf1900a5fbb03dcd4da344ed", optional = true }
 
 [dev-dependencies]
-# Enables the FFmpeg comparison oracle automatically for `cargo test`, while `cargo build`
-# stays pure Rust with no FFmpeg linkage.
-ffmpeg_rs = { path = ".", features = ["ffmpeg-oracle"] }
+# Enables the FFmpeg comparison oracle and the software fallbacks automatically for `cargo test`,
+# while `cargo build` stays pure Rust with no FFmpeg linkage.
+ffmpeg_rs = { path = ".", features = [
+    "ffmpeg-oracle",
+    "software-av1",
+    "software-h264",
+] }
 
 [build-dependencies]
 bindgen = { version = "0.73.2", default-features = false, features = [
@@ -25,6 +38,15 @@ pkg-config = "0.3.34"
 [profile.dev]
 # Tests compare many pixels. Overflow checks and debug assertions stay enabled.
 opt-level = 1
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+# NASM 3.02 crashes when it writes debug information for these files. The build script ignores that,
+# and symbols are missing.
+debug = false
+
+[profile.dev.package.rav1d]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

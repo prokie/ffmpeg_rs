@@ -21,6 +21,15 @@ use std::fs::File;
 /// How far encoders may exceed the target bitrate.
 const MAX_BITRATE_RATIO: f64 = 1.15;
 
+/// How much larger than those of FFmpeg streams with many keyframes may be.
+const MAX_SIZE_RATIO: f64 = 1.15;
+
+/// Whether H.264 streams with B-frames can be decoded.
+const HAS_H264_B_FRAMES: bool = true;
+
+/// A size that is too small for all encoders.
+const TOO_SMALL: (u32, u32) = (16, 16);
+
 /// Like [`common::lock_hardware`], but allows other tests to use the hardware for decoding.
 fn lock_hardware_for_decoding() -> File {
     let file = common::lock_file();

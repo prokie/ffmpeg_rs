@@ -9,8 +9,8 @@ use crate::bitstream::h264::{
 };
 use crate::bitstream::nal_units;
 use crate::codec::Codec;
+use crate::common::check_h264;
 use crate::error::{Error, Result};
-use crate::hardware::check_h264;
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::SurfaceFrame;

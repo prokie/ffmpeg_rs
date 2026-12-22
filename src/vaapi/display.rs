@@ -11,8 +11,8 @@ use std::sync::Arc;
 use super::ffi::*;
 use super::surface::{Surface, integer_attribute};
 use crate::codec::Codec;
+use crate::common::Capability;
 use crate::error::{Error, Result};
-use crate::hardware::Capability;
 
 /// Calls a libva function with a display as first argument, and checks its status.
 macro_rules! va {

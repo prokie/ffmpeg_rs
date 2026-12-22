@@ -8,8 +8,8 @@ use crate::bitstream::av1::{
     SequenceHeader, TileGroup, Unit, obus,
 };
 use crate::codec::Codec;
+use crate::common::{av1_crop, av1_picture_size, check_av1};
 use crate::error::{Error, Result};
-use crate::hardware::{av1_crop, av1_picture_size, check_av1};
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::{PooledSurface, SurfaceFrame};

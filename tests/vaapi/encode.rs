@@ -8,7 +8,10 @@ use ffmpeg_rs::{
 
 use crate::backend::{Decoder, DecoderConfig, Display, Encoder, EncoderConfig};
 use crate::common::{DEFAULTS, Random, clip, lock_hardware, time_and_size};
-use crate::{MAX_BITRATE_RATIO, encode_with_ffmpeg, lock_hardware_for_decoding, nv12_planes, open};
+use crate::{
+    MAX_BITRATE_RATIO, MAX_SIZE_RATIO, TOO_SMALL, encode_with_ffmpeg, lock_hardware_for_decoding,
+    nv12_planes, open,
+};
 
 const CODECS: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
 
@@ -285,7 +288,10 @@ fn assert_similar_to_ffmpeg(display: &Display, config: EncoderConfig, frames: &[
         ours[0] > theirs[0] - 1.0 && ours[1] > theirs[1] - 1.0,
         "{info}"
     );
-    assert!(sizes[0] as f64 <= sizes[1] as f64 * 1.15, "{info}");
+    assert!(
+        sizes[0] as f64 <= sizes[1] as f64 * MAX_SIZE_RATIO,
+        "{info}"
+    );
 }
 
 /// Removes rows and columns from the bottom and right.
@@ -479,7 +485,7 @@ fn unusable_settings_are_rejected() {
             (0, 180),
             (321, 180),
             (320, 181),
-            (16, 16),
+            TOO_SMALL,
             (16384, 8192),
             (100_000, 2),
         ];

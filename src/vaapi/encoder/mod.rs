@@ -8,9 +8,9 @@ use super::dma_buf::DmaBuf;
 use super::ffi::*;
 use super::surface::{Image, NV12, Surface};
 use crate::codec::{Codec, EncodedPacket, VideoEncoder};
+use crate::common::{BUFFER_DURATION, EncoderConfig, StageTimes, convert};
 use crate::error::{Error, Result};
 use crate::frame::CpuFrameRef;
-use crate::hardware::{BUFFER_DURATION, EncoderConfig, StageTimes, convert};
 use crate::scaler::{CpuScaler, ScalerConfig};
 
 mod av1;

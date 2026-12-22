@@ -1,5 +1,5 @@
 //! Error types for frame validation, color conversion/scaling, bitstream parsing/writing, and
-//! hardware encoding/decoding.
+//! encoding/decoding.
 
 use std::fmt;
 
@@ -76,11 +76,11 @@ pub enum Error {
     InvalidSetting(&'static str),
     /// This system has no hardware, driver, or library for the requested operation.
     NotAvailable(&'static str),
-    /// A hardware driver reported an error.
+    /// A hardware driver or codec library reported an error.
     Driver {
-        /// Name of the driver function that failed.
+        /// Name of the function that failed.
         function: &'static str,
-        /// Error message of the driver.
+        /// Error message of the driver or library.
         message: &'static str,
     },
 }

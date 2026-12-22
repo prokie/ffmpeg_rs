@@ -8,11 +8,11 @@ use crate::bitstream::hevc::{
 };
 use crate::bitstream::nal_units;
 use crate::codec::Codec;
+use crate::common::check_hevc;
 use crate::d3d11::device::Device;
 use crate::d3d11::ffi::*;
 use crate::d3d11::texture::TextureFrame;
 use crate::error::{Error, Result};
-use crate::hardware::check_hevc;
 
 pub(super) struct Decoder {
     device: Device,

@@ -3,14 +3,15 @@
 #![cfg(target_arch = "x86_64")]
 
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_and_si128, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi16,
-    _mm_storeu_si128, _mm256_add_epi16, _mm256_add_epi32, _mm256_avg_epu8, _mm256_castsi256_si128,
-    _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_mullo_epi32, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256,
-    _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srai_epi32,
-    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
-    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    __m128i, __m256i, _mm_and_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_or_si128,
+    _mm_set1_epi16, _mm_storeu_si128, _mm_unpacklo_epi64, _mm256_add_epi16, _mm256_add_epi32,
+    _mm256_avg_epu8, _mm256_castsi256_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16,
+    _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_mullo_epi32,
+    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srai_epi32, _mm256_storeu_si256,
+    _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8,
+    _mm256_unpacklo_epi16,
 };
 
 use super::bt709::{
@@ -18,6 +19,7 @@ use super::bt709::{
     rgb_row_pair_to_nv12_scalar, rgb_row_to_yuv444_scalar, swap_rb_row_scalar,
     yuv420p_to_nv12_uv_row_scalar, yuv444_row_to_rgb_scalar, yuyv_row_pair_to_nv12_scalar,
 };
+use super::filter::FilterTable;
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -780,6 +782,129 @@ pub(crate) unsafe fn swap_rb_row_avx2(src: &[u8], dst: &mut [u8]) {
     }
     if simd_bytes < bytes {
         swap_rb_row_scalar(&src[simd_bytes..], &mut dst[simd_bytes..]);
+    }
+}
+
+/// A [`FilterTable`] laid out for AVX2, which filters 8 output samples at a time.
+///
+/// Every output sample gets the same number of weights, so that no branches are needed.
+#[derive(Debug, Clone)]
+pub(crate) struct HorizontalFilter {
+    src_len: usize,
+    dst_len: usize,
+    /// Number of blocks of 8 source samples per output sample.
+    blocks: usize,
+    /// First source sample of each output sample, padded to groups of 8.
+    starts: Vec<[u32; 8]>,
+    /// Weights of 8 source samples of output sample `i`, then of output sample `i + 4`: `blocks`
+    /// of these for each `i` in `0..4`, for each group of 8 output samples.
+    weights: Vec<[i16; 16]>,
+}
+
+impl HorizontalFilter {
+    /// Returns `None` if the source is too narrow for this layout.
+    pub(crate) fn new(table: &FilterTable, src_len: usize) -> Option<Self> {
+        let blocks = table.max_taps.div_ceil(8);
+        let last_start = src_len.checked_sub(blocks * 8)?;
+        let groups = table.dst_len.div_ceil(8);
+        let mut starts = vec![[0; 8]; groups];
+        let mut weights = vec![[0; 16]; groups * 4 * blocks];
+        for (x, &tap) in table.taps.iter().enumerate() {
+            let (group, lane) = (x / 8, x % 8);
+            // Samples near the right edge begin earlier, with weights of 0, to stay in the row.
+            let start = (tap.start as usize).min(last_start);
+            let skipped = tap.start as usize - start;
+            starts[group][lane] = start as u32;
+            for (k, &weight) in table.weights_for(tap).iter().enumerate() {
+                let k = k + skipped;
+                let block = &mut weights[(group * 4 + lane % 4) * blocks + k / 8];
+                block[lane / 4 * 8 + k % 8] = weight;
+            }
+        }
+        Some(Self {
+            src_len,
+            dst_len: table.dst_len,
+            blocks,
+            starts,
+            weights,
+        })
+    }
+
+    /// Filters one row like [`super::filter::scale_h_u8_to_u16_scalar`].
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure the `avx2` target feature is supported at runtime.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn apply(&self, src: &[u8], dst: &mut [u16]) {
+        assert!(src.len() >= self.src_len);
+        assert_eq!(dst.len(), self.dst_len);
+        // The number of blocks is known at compile time for ratios up to 7.
+        // SAFETY: AVX2 is supported, and the lengths were checked.
+        unsafe {
+            match self.blocks {
+                1 => self.apply_blocks::<1>(src, dst),
+                2 => self.apply_blocks::<2>(src, dst),
+                _ => self.apply_blocks::<0>(src, dst),
+            }
+        }
+    }
+
+    /// `BLOCKS` is `self.blocks`, or 0 for any number.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure that AVX2 is supported, and that `src` has at least `self.src_len`
+    /// samples.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn apply_blocks<const BLOCKS: usize>(&self, src: &[u8], dst: &mut [u16]) {
+        let blocks = if BLOCKS == 0 { self.blocks } else { BLOCKS };
+        let groups = self
+            .starts
+            .iter()
+            .zip(self.weights.chunks_exact(4 * blocks))
+            .zip(dst.chunks_mut(8));
+        for ((starts, weights), out) in groups {
+            // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`. `new` limits
+            // each start to `src_len - blocks * 8`, so blocks of 8 bytes are within `src`.
+            let row = unsafe {
+                let mut sums = [_mm256_setzero_si256(); 4];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    let low = src.as_ptr().add(starts[i] as usize);
+                    let high = src.as_ptr().add(starts[i + 4] as usize);
+                    for block in 0..blocks {
+                        let samples = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(
+                            _mm_loadl_epi64(low.add(block * 8).cast()),
+                            _mm_loadl_epi64(high.add(block * 8).cast()),
+                        ));
+                        let w = _mm256_loadu_si256(weights[i * blocks + block].as_ptr().cast());
+                        *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(samples, w));
+                    }
+                }
+                // Adding neighbors twice leaves the sums of samples 0 to 3 in the low half, and
+                // of 4 to 7 in the high one.
+                let sums = _mm256_hadd_epi32(
+                    _mm256_hadd_epi32(sums[0], sums[1]),
+                    _mm256_hadd_epi32(sums[2], sums[3]),
+                );
+                let rounded =
+                    _mm256_srai_epi32::<8>(_mm256_add_epi32(sums, _mm256_set1_epi32(128)));
+                // The weights add up to `WEIGHT_ONE`, so results are at most 255 * 64.
+                _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(
+                    rounded, rounded,
+                )))
+            };
+            if let Ok(out) = <&mut [u16; 8]>::try_from(&mut *out) {
+                // SAFETY: `out` has 16 bytes.
+                unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), row) };
+            } else {
+                let mut values = [0u16; 8];
+                // SAFETY: `values` has 16 bytes.
+                unsafe { _mm_storeu_si128(values.as_mut_ptr().cast(), row) };
+                out.copy_from_slice(&values[..out.len()]);
+            }
+        }
     }
 }
 

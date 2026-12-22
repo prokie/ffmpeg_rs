@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::ffi::*;
 use crate::codec::Codec;
+use crate::common::Capability;
 use crate::error::{Error, Result};
-use crate::hardware::Capability;
 
 /// A GPU, opened with Direct3D 11.
 ///

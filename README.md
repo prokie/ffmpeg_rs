@@ -42,13 +42,32 @@ Pictures are shared with other APIs without copying them to the CPU:
 - Linux: `Encoder::encode_dma_buf` and `SurfaceFrame::export_dma_buf`.
 - Windows: `Encoder::encode_texture` and `TextureFrame::copy_to` with a `SharedTexture`, which wraps an `ID3D11Texture2D` or an NT handle from another device, API, or process. `Device::from_raw` uses an existing `ID3D11Device`.
 
+## Software Fallbacks
+
+Optional features add the module `ffmpeg_rs::software` for systems whose GPU can't encode or decode a video. Its `Encoder` and `Decoder` work like the hardware ones, but need no `Display`:
+
+| Feature | Codec | Library | Needed for building |
+|---|---|---|---|
+| `software-h264` | H.264 encoding and decoding | [OpenH264](https://github.com/cisco/openh264) (BSD-2-Clause) | C++ compiler, [NASM](https://nasm.us) for good speed |
+| `software-av1` | AV1 decoding | [rav1d](https://github.com/memorysafety/rav1d) (BSD-2-Clause) | NASM |
+
+- H.264 streams with B-frames are rejected, because OpenH264 decodes some of them wrongly.
+- H.264 pictures can have up to 3840x2160 pixels for encoding and 4096x2304 for decoding, also in portrait format.
+- Cisco only pays the H.264 patent fees for its own binaries, not for builds from source like this one.
+- NASM 3.02 crashes when it writes debug information. Projects that use `software-h264` need this in their `Cargo.toml` if they build with debug information:
+
+  ```toml
+  [profile.dev.package.openh264-sys2]
+  debug = false
+  ```
+
 ## Build & Test
 
 ```sh
 # Pure-Rust library build (no FFmpeg headers or linkage)
 cargo build
 
-# Run unit tests + FFmpeg differential tests (requires FFmpeg 6.1+ dev libs)
+# Run unit tests + FFmpeg differential tests (requires FFmpeg 6.1+ dev libs, NASM, and a C++ compiler)
 cargo test
 
 # Encode and decode 10,000 frames per codec and check the memory usage
@@ -60,6 +79,8 @@ On Linux, `pkg-config` finds FFmpeg. On Windows, the tests need two variables:
 
 - `FFMPEG_DIR`: a shared FFmpeg build with `include`, `lib`, and `bin` directories, such as `ffmpeg-n8.1-latest-win64-gpl-shared` from [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases). Its `bin` directory doesn't have to be on the `PATH`.
 - `LIBCLANG_PATH`: the directory of `libclang.dll`, which LLVM installs.
+
+NASM has to be in `PATH`, also for `rust-analyzer`.
 
 ## Benchmark
 

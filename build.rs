@@ -19,6 +19,14 @@ fn main() {
     if !oracle_enabled || !matches!(&*target_os, "linux" | "windows") {
         return;
     }
+    let has_software = ["CARGO_FEATURE_SOFTWARE_AV1", "CARGO_FEATURE_SOFTWARE_H264"]
+        .iter()
+        .any(|feature| env::var_os(feature).is_some());
+    if has_software && target_os == "linux" {
+        // `rav1d` and OpenH264 define the functions that FFmpeg expects from its own copies of dav1d
+        // and OpenH264. Without this, FFmpeg would call those in the test program.
+        println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+    }
 
     let include_paths = match env::var_os("FFMPEG_DIR") {
         Some(dir) => link_directory(Path::new(&dir)),

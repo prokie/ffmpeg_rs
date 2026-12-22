@@ -8,8 +8,8 @@ use super::device::{Device, decoder_profile};
 use super::ffi::*;
 use super::texture::{PooledTexture, TextureFrame, TexturePool};
 use crate::codec::{Codec, DecodedFrame, VideoDecoder};
+use crate::common::DecoderConfig;
 use crate::error::{Error, Result};
-use crate::hardware::DecoderConfig;
 
 mod av1;
 mod h264;

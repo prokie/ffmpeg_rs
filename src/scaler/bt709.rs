@@ -181,55 +181,6 @@ pub(crate) fn rgb_to_nv12_scalar<const IS_BGRA: bool>(
     }
 }
 
-/// Converts a full packed BGRA/RGBA frame to planar YUV420P (scalar).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rgb_to_yuv420p_scalar<const IS_BGRA: bool>(
-    src: &[u8],
-    src_stride: usize,
-    dst_y: &mut [u8],
-    dst_y_stride: usize,
-    dst_u: &mut [u8],
-    dst_u_stride: usize,
-    dst_v: &mut [u8],
-    dst_v_stride: usize,
-    width: usize,
-    height: usize,
-) {
-    let cw = width.div_ceil(2);
-    let ch = height.div_ceil(2);
-    for cy in 0..ch {
-        let y0 = cy * 2;
-        let y1 = (y0 + 1).min(height - 1);
-        let s0 = &src[y0 * src_stride..y0 * src_stride + width * 4];
-        let s1 = &src[y1 * src_stride..y1 * src_stride + width * 4];
-        let u_row = &mut dst_u[cy * dst_u_stride..cy * dst_u_stride + cw];
-        let v_row = &mut dst_v[cy * dst_v_stride..cy * dst_v_stride + cw];
-        for cx in 0..cw {
-            let x0 = cx * 2;
-            let x1 = (x0 + 1).min(width - 1);
-            let (r00, g00, b00) = load_rgb::<IS_BGRA>(&s0[x0 * 4..x0 * 4 + 4]);
-            let (r01, g01, b01) = load_rgb::<IS_BGRA>(&s0[x1 * 4..x1 * 4 + 4]);
-            let (r10, g10, b10) = load_rgb::<IS_BGRA>(&s1[x0 * 4..x0 * 4 + 4]);
-            let (r11, g11, b11) = load_rgb::<IS_BGRA>(&s1[x1 * 4..x1 * 4 + 4]);
-            dst_y[y0 * dst_y_stride + x0] = rgb_to_y(r00, g00, b00);
-            if x1 > x0 {
-                dst_y[y0 * dst_y_stride + x1] = rgb_to_y(r01, g01, b01);
-            }
-            if y1 > y0 {
-                dst_y[y1 * dst_y_stride + x0] = rgb_to_y(r10, g10, b10);
-                if x1 > x0 {
-                    dst_y[y1 * dst_y_stride + x1] = rgb_to_y(r11, g11, b11);
-                }
-            }
-            let rs = r00 + r01 + r10 + r11;
-            let gs = g00 + g01 + g10 + g11;
-            let bs = b00 + b01 + b10 + b11;
-            u_row[cx] = rgb_sum4_to_u(rs, gs, bs);
-            v_row[cx] = rgb_sum4_to_v(rs, gs, bs);
-        }
-    }
-}
-
 /// Converts one packed BGRA/RGBA row to packed 4:2:2 YUYV (`Y0, U, Y1, V`).
 pub(crate) fn rgb_row_to_yuyv_scalar<const IS_BGRA: bool>(src_row: &[u8], dst_yuyv: &mut [u8]) {
     let pairs = dst_yuyv.len() / 4;

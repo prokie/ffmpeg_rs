@@ -32,6 +32,15 @@ mod backend {
 /// regardless of its settings.
 const MAX_BITRATE_RATIO: f64 = 1.25;
 
+/// How much larger than those of FFmpeg streams with many keyframes may be.
+const MAX_SIZE_RATIO: f64 = 1.15;
+
+/// Whether H.264 streams with B-frames can be decoded.
+const HAS_H264_B_FRAMES: bool = true;
+
+/// A size that is too small for all encoders.
+const TOO_SMALL: (u32, u32) = (16, 16);
+
 /// Encodes frames with FFmpeg on the same hardware, with the same rate control as in our encoder.
 fn encode_with_ffmpeg(config: &backend::EncoderConfig, frames: &[CpuFrame]) -> Vec<EncodedPacket> {
     let bitrate = config.bitrate.to_string();

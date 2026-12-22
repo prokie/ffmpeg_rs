@@ -8,11 +8,11 @@ use crate::bitstream::av1::{
     SequenceHeader, TileGroup, Unit, obus,
 };
 use crate::codec::Codec;
+use crate::common::{av1_crop, av1_picture_size, check_av1};
 use crate::d3d11::device::Device;
 use crate::d3d11::ffi::*;
 use crate::d3d11::texture::{PooledTexture, TextureFrame};
 use crate::error::{Error, Result};
-use crate::hardware::{av1_crop, av1_picture_size, check_av1};
 
 pub(super) struct Decoder {
     device: Device,

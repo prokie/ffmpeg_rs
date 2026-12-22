@@ -49,8 +49,8 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 ### Phase 1 — Color Conversion & Scaling (`libswscale` Replacement) (Done)
 - Implement limited-range BT.709 conversion and scaling between `BGRA`/`RGBA`/`YUYV`/`YUV420P`/`YUV444P` and `NV12` (SIMD CPU and/or `wgpu` compute shader).
 - Diff pixel-by-pixel against `libswscale` across even, odd-height, and downscaled sizes, and benchmark 1080p/1440p/4K ms/frame.
-- **Optional follow-up (if CPU scaling or CPU `NV12→RGB` is on the hot path):**
-  - Vectorize horizontal filtering (`scale_h_u8_to_u16_avx2`) and feed Y/U/V ring buffers from a single `rgb_row_to_yuv444` pass per source row to speed up CPU downscales (currently ~25 ms for 1440p→1080p and ~54 ms for 4K→1080p `BGRA→NV12` vs `libswscale` at ~7 ms and ~10 ms).
+- **CPU downscaling** was vectorized in Phase 5: `BGRA→NV12` takes 2.9 ms for 1440p→1080p and 5.3 ms for 4K→1080p on a Ryzen 5 8600G, `libswscale` 5.8 ms and 8.5 ms.
+- **Optional follow-up (if CPU `NV12→RGB` is on the hot path):**
   - Vectorize NV12 UV deinterleave and 2×2 chroma upsampling for `NV12→BGRA/RGBA` (currently ~5.1 ms at 1080p).
 
 ### Phase 2 — Bitstream & Codec Foundations (Done)
@@ -87,7 +87,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 - **Decisions:**
   - Decoders use D3D11VA with our own parsers and DPBs, like the VA-API ones, because Media Foundation needs Store extensions to decode HEVC and AV1. Encoders are the asynchronous Media Foundation transforms of the GPU drivers, the only encoding API that all vendors support.
   - `d3d11::ffi` is written by hand and loads the DLLs at runtime, because Windows N editions have no Media Foundation.
-  - `src/hardware.rs` contains the settings and checks that both backends share, and `tests/d3d11` runs the decoder and encoder tests of `tests/vaapi`.
+  - `src/common.rs` contains the settings and checks that both backends share, and `tests/d3d11` runs the decoder and encoder tests of `tests/vaapi`.
   - Settings have to be sent before the media types, otherwise AMD's encoders double the bitrate. Starting them without valid types crashes the driver.
   - AMD's encoders pad H.264 and HEVC to the constant bitrate, which is removed. A minimum QP of 12 stops them from refining static pictures forever.
   - AMD's AV1 transform only starts with multiples of 64x16 pixels and 1920x1080. The media types are accepted for all sizes, and starting the stream then fails with `E_FAIL`. Other sizes are padded, and the real size is patched into the frame headers as render size, as with VA-API. FFmpeg's `av1_mf` fails for them.
@@ -106,7 +106,23 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - The first two were only seen with Adrenalin 26.12.1 (32.0.32031), the only tested version. Users report that videos repeat old frames with it on RDNA 3, and not with 26.11.2. This may be the same bug, so test other versions.
 - **Inaccurate bitrate:** AMD's HEVC encoder exceeds 500 kbit/s by up to 15 % with all settings, so tests allow 25 % (`MAX_BITRATE_RATIO`).
 
-### Phase 5 — Software Fallbacks & Entmoot Integration
-- Integrate existing software fallbacks (`rav1d` for AV1 decode, `openh264` for H.264 fallback).
-- Run end-to-end quality, latency, and soak benchmarks against `entmoot-video`.
-- Plug into `entmoot-video`'s `VideoEncoder` / `VideoDecoder` traits and gate FFmpeg off by default.
+### Phase 5 — Software Fallbacks & Entmoot Integration (In Progress)
+- [x] Vectorize CPU downscaling (see Phase 1).
+- [x] Integrate existing software fallbacks (`rav1d` for AV1 decode, `openh264` for H.264 fallback).
+- [ ] Plug into `entmoot-video`'s `VideoEncoder` / `VideoDecoder` traits, next to FFmpeg.
+- [ ] Run end-to-end quality, latency, and soak benchmarks against `entmoot-video`.
+- [ ] Gate FFmpeg off by default.
+- **Decisions:**
+  - `software` has the interface of the hardware backends, and `tests/software` runs their tests. Our parsers and DPBs find lost packets, unsupported streams, and too large pictures, and put pictures in output order. The libraries only decode the samples.
+  - `openh264-sys2` is used directly, because the `openh264` crate lacks threads, slices, and CABAC, and has more dependencies.
+  - `rav1d` is pinned to a commit after 1.1.0. That release aborts the process when a frame is damaged ([#1497](https://github.com/memorysafety/rav1d/issues/1497)). In a stress test with 280,000 packets, most of them damaged, the commit neither crashed nor hung. Go back to crates.io with the next release.
+- **OpenH264 2.7 problems**, none of which is reported as an error:
+  - B-frames are decoded wrongly with temporal direct prediction, and with deblocking of 8x8 transforms, so they are rejected. `entmoot-video` never sends any.
+  - Pictures are delayed unless the profile is Scalable Baseline, and `FlushFrame` leaks them. The SPS is therefore rewritten with that profile, which has the same syntax as High.
+  - Scaling lists are only updated if the PPS gets another identifier, so a new decoder is created if a keyframe replaces parameter sets.
+  - Frame rates above 60 are encoded as 60, so the bitrate is scaled down for them.
+  - Keyframes have a QP of at most 32. With detailed text, they can be 30 times as large as the average frame. The bitrate is accurate over time.
+- **Speed** at 1080p (Ryzen 5 8600G): H.264 encoding 4.4 ms with 4 slices, H.264 decoding 4.9 ms, and AV1 decoding 1.3 ms.
+- **Open:**
+  - The software fallbacks never ran on Linux. `build.rs` hides their symbols there, because FFmpeg would otherwise use them instead of its own dav1d and OpenH264. A program that links both needs `-Wl,--exclude-libs,ALL` too.
+  - Not covered without FFmpeg: software AV1 and HEVC encoding, software HEVC decoding, 4:4:4 video, and encoding on NVIDIA GPUs on Linux.

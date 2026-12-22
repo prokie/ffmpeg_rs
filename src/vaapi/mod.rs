@@ -12,7 +12,7 @@ mod encoder;
 mod ffi;
 mod surface;
 
-pub use crate::hardware::{Capability, DecoderConfig, EncoderConfig, StageTimes};
+pub use crate::common::{Capability, DecoderConfig, EncoderConfig, StageTimes};
 pub use decoder::{DecodedSurface, Decoder};
 pub use display::Display;
 pub use dma_buf::{DmaBuf, DmaBufPlane};

@@ -6,11 +6,11 @@ use super::{Buffer, CodecDecoder, DecodedTexture, Job, Session, Slices};
 use crate::bitstream::h264::{Dpb, Parser, ReferenceKind, ResolvedScalingLists, Slice, Unit};
 use crate::bitstream::{SliceKind, nal_units};
 use crate::codec::Codec;
+use crate::common::check_h264;
 use crate::d3d11::device::Device;
 use crate::d3d11::ffi::*;
 use crate::d3d11::texture::TextureFrame;
 use crate::error::{Error, Result};
-use crate::hardware::check_h264;
 
 pub(super) struct Decoder {
     device: Device,

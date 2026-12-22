@@ -4,11 +4,11 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use crate::codec::Codec;
+use crate::common::{EncoderConfig, MAX_KEYFRAME_INTERVAL};
 use crate::d3d11::device::Device;
 use crate::d3d11::ffi::*;
 use crate::d3d11::texture::Texture;
 use crate::error::{Error, Result};
-use crate::hardware::{EncoderConfig, MAX_KEYFRAME_INTERVAL};
 
 /// How long an encoder may take for one frame.
 const TIMEOUT: Duration = Duration::from_secs(5);

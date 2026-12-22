@@ -8,7 +8,7 @@ use ffmpeg_rs::{Codec, DecodedFrame, EncodedPacket, Error, PixelFormat, VideoDec
 
 use crate::backend::{Decoder, DecoderConfig, Display};
 use crate::common::{DEFAULTS, Random, Stream, encode, encode_streams, join, time_and_size};
-use crate::{lock_hardware_for_decoding, nv12_planes, open};
+use crate::{HAS_H264_B_FRAMES, lock_hardware_for_decoding, nv12_planes, open};
 
 fn decoder(display: &Display, codec: Codec) -> Decoder {
     let config = DecoderConfig {
@@ -82,6 +82,7 @@ fn h264_matches_ffmpeg() {
         ..DEFAULTS
     };
     let params = |params| [("x264-params", params)];
+    let b_frames = |count| if HAS_H264_B_FRAMES { count } else { 0 };
     assert_decodes_like_ffmpeg(
         Codec::H264,
         40,
@@ -97,7 +98,7 @@ fn h264_matches_ffmpeg() {
             },
             // Reordering, references among B-frames, and weighted prediction.
             EncoderOptions {
-                max_b_frames: 3,
+                max_b_frames: b_frames(3),
                 gop_size: 30,
                 private: &params("ref=4:b-pyramid=normal:weightp=2:weightb=1:direct=temporal"),
                 ..x264
@@ -105,7 +106,7 @@ fn h264_matches_ffmpeg() {
             EncoderOptions {
                 width: 1920,
                 height: 1080,
-                max_b_frames: 5,
+                max_b_frames: b_frames(5),
                 private: &params("ref=2:b-pyramid=strict:b-adapt=0:direct=spatial"),
                 ..x264
             },
@@ -122,7 +123,7 @@ fn h264_matches_ffmpeg() {
                 ..x264
             },
             EncoderOptions {
-                max_b_frames: 2,
+                max_b_frames: b_frames(2),
                 private: &params("cqm8i=1,2,3:cqm8p=20,8,7:cqm4p=9,8,7,6,5,4,3,2,1,2,3,4,5,6,7,8"),
                 ..x264
             },

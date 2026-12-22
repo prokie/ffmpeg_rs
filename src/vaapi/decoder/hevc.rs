@@ -9,8 +9,8 @@ use crate::bitstream::hevc::{
 };
 use crate::bitstream::nal_units;
 use crate::codec::Codec;
+use crate::common::check_hevc;
 use crate::error::{Error, Result};
-use crate::hardware::check_hevc;
 use crate::vaapi::display::{Display, profiles};
 use crate::vaapi::ffi::*;
 use crate::vaapi::surface::SurfaceFrame;

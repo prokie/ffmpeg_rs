@@ -480,7 +480,8 @@ pub fn picture_numbers(codec: Codec, packets: &[EncodedPacket]) -> Result<Vec<i3
     let context = new_context(ptr::null())?;
     // SAFETY: the parser is closed before returning, and the input is padded as FFmpeg requires.
     unsafe {
-        let parser = raw::av_parser_init(av_codec_id(codec) as c_int);
+        // The type of the parameter depends on the version of FFmpeg.
+        let parser = raw::av_parser_init(av_codec_id(codec) as _);
         if parser.is_null() {
             return Err(format!("FFmpeg has no parser for {codec:?}"));
         }

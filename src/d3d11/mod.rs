@@ -15,7 +15,7 @@ mod ffi;
 mod shared;
 mod texture;
 
-pub use crate::hardware::{Capability, DecoderConfig, EncoderConfig, StageTimes};
+pub use crate::common::{Capability, DecoderConfig, EncoderConfig, StageTimes};
 pub use decoder::{DecodedTexture, Decoder};
 pub use device::Device;
 pub use encoder::Encoder;

@@ -1,15 +1,22 @@
 //! Pure-Rust video processing library with limited-range BT.709 color conversion and scaling,
 //! H.264, HEVC, and AV1 header processing, and hardware encoding and decoding on Linux and Windows.
+//!
+//! The features `software-h264` and `software-av1` add encoders and decoders for the CPU.
 
 pub mod bitstream;
 pub mod codec;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod common;
 #[cfg(target_os = "windows")]
 pub mod d3d11;
 pub mod error;
 pub mod frame;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod hardware;
 pub mod scaler;
+#[cfg(all(
+    any(feature = "software-av1", feature = "software-h264"),
+    any(target_os = "linux", target_os = "windows")
+))]
+pub mod software;
 #[cfg(target_os = "linux")]
 pub mod vaapi;
 

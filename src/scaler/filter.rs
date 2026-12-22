@@ -1,5 +1,10 @@
 //! Separable fixed-point resampling tables and streaming ring-buffer scalers.
 
+use std::ops::Range;
+
+#[cfg(target_arch = "x86_64")]
+use super::simd_x86::HorizontalFilter;
+
 /// Filtering algorithm used when resizing video frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScaleFilter {
@@ -239,56 +244,43 @@ pub(crate) fn scale_v_u16_to_u8_scalar(
 }
 
 /// Vertically filters cached packed 4-channel `u16` rows from a flat row-major buffer (with
-/// `ring_stride` elements between rows) into `BGRA`/`RGBA`, optionally swapping R and B.
-pub(crate) fn scale_v_u16_to_rgba_scalar(
+/// `ring_stride` elements between rows) into `BGRA`/`RGBA`, swapping R and B.
+pub(crate) fn scale_v_u16_to_rgba_swapped_scalar(
     ring: &[u16],
     ring_stride: usize,
     ring_slots: &[usize],
     weights: &[i16],
     dst: &mut [u8],
-    swap_rb: bool,
 ) {
     let round = 1i32 << 19;
-    let width = dst.len() / 4;
-    if !swap_rb {
-        for x in 0..(width * 4) {
-            let mut sum = 0i32;
-            for (&slot, &w) in ring_slots.iter().zip(weights.iter()) {
-                sum += i32::from(ring[slot * ring_stride + x]) * i32::from(w);
+    let row_len = dst.len();
+    for (px, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let base = px * 4;
+        let mut sums = [round; 4];
+        for (&slot, &w) in ring_slots.iter().zip(weights) {
+            let row = &ring[slot * ring_stride..][..row_len];
+            for (sum, &value) in sums.iter_mut().zip(&row[base..base + 4]) {
+                *sum += i32::from(value) * i32::from(w);
             }
-            dst[x] = ((sum + round) >> 20).clamp(0, 255) as u8;
         }
-    } else {
-        let row_len = width * 4;
-        for px in 0..width {
-            let base = px * 4;
-            let mut s0 = 0i32;
-            let mut s1 = 0i32;
-            let mut s2 = 0i32;
-            let mut s3 = 0i32;
-            for (&slot, &w) in ring_slots.iter().zip(weights.iter()) {
-                let row = &ring[slot * ring_stride..slot * ring_stride + row_len];
-                let wi = i32::from(w);
-                s0 += i32::from(row[base]) * wi;
-                s1 += i32::from(row[base + 1]) * wi;
-                s2 += i32::from(row[base + 2]) * wi;
-                s3 += i32::from(row[base + 3]) * wi;
-            }
-            dst[base] = ((s2 + round) >> 20).clamp(0, 255) as u8;
-            dst[base + 1] = ((s1 + round) >> 20).clamp(0, 255) as u8;
-            dst[base + 2] = ((s0 + round) >> 20).clamp(0, 255) as u8;
-            dst[base + 3] = ((s3 + round) >> 20).clamp(0, 255) as u8;
+        for (value, channel) in out.iter_mut().zip([2, 1, 0, 3]) {
+            *value = (sums[channel] >> 20).clamp(0, 255) as u8;
         }
     }
 }
 
 /// Streaming separable scaler caching horizontally filtered rows in a flat ring buffer.
 ///
-/// Each source row is horizontally filtered at most once as destination rows advance top-to-bottom.
+/// To produce a destination row, first [`store`](Self::store_row) the
+/// [source rows](Self::source_rows) that aren't [cached](Self::contains_row) yet. Each source row
+/// is horizontally filtered at most once as destination rows advance top-to-bottom.
 #[derive(Debug, Clone)]
 pub(crate) struct RingBufferScaler {
-    pub(crate) h_table: FilterTable,
-    pub(crate) v_table: FilterTable,
+    h_table: FilterTable,
+    v_table: FilterTable,
+    use_avx2: bool,
+    #[cfg(target_arch = "x86_64")]
+    h_avx2: Option<HorizontalFilter>,
     channels: usize,
     ring: Vec<u16>,
     row_len: usize,
@@ -298,6 +290,7 @@ pub(crate) struct RingBufferScaler {
 }
 
 impl RingBufferScaler {
+    /// `use_avx2` may only be true if the CPU supports AVX2.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         src_w: usize,
@@ -308,10 +301,14 @@ impl RingBufferScaler {
         ratio_y: f64,
         filter: ScaleFilter,
         channels: usize,
+        use_avx2: bool,
     ) -> Self {
         let h_table = FilterTable::new(src_w, dst_w, ratio_x, filter);
         let v_table = FilterTable::new(src_h, dst_h, ratio_y, filter);
-        let ring_size = v_table.max_taps;
+        #[cfg(target_arch = "x86_64")]
+        let h_avx2 = (use_avx2 && channels == 1)
+            .then(|| HorizontalFilter::new(&h_table, src_w))
+            .flatten();
         let row_len = dst_w * channels;
         // Pad to an odd multiple of 32 u16s (64 bytes) for 32-byte AVX2 row alignment
         // while avoiding power-of-two / 4 KiB L1D cache-set aliasing across rows.
@@ -319,19 +316,29 @@ impl RingBufferScaler {
         if ring_stride > 0 && ring_stride.is_multiple_of(64) {
             ring_stride += 32;
         }
-        let ring = vec![0u16; ring_size * ring_stride];
-        let ring_src_y = vec![usize::MAX; ring_size];
-        let slot_indices = Vec::with_capacity(ring_size);
-        Self {
+        let ring_size = v_table.max_taps;
+        let mut scaler = Self {
             h_table,
             v_table,
+            use_avx2,
+            #[cfg(target_arch = "x86_64")]
+            h_avx2,
             channels,
-            ring,
+            ring: Vec::new(),
             row_len,
             ring_stride,
-            ring_src_y,
-            slot_indices,
-        }
+            ring_src_y: Vec::new(),
+            slot_indices: Vec::with_capacity(ring_size),
+        };
+        scaler.set_ring_size(ring_size);
+        scaler
+    }
+
+    /// Changes how many of the last source rows are kept, and drops the cached ones.
+    fn set_ring_size(&mut self, rows: usize) {
+        assert!(rows >= self.v_table.max_taps);
+        self.ring = vec![0; rows * self.ring_stride];
+        self.ring_src_y = vec![usize::MAX; rows];
     }
 
     /// Resets cached source row indices before starting a new frame.
@@ -339,39 +346,77 @@ impl RingBufferScaler {
         self.ring_src_y.fill(usize::MAX);
     }
 
-    /// Produces one single-channel destination row, invoking `fill_h(src_y, ring_row, &h_table)`
-    /// on cache misses.
-    pub(crate) fn produce_u8_row<F>(
-        &mut self,
-        dst_y: usize,
-        dst: &mut [u8],
-        use_avx2: bool,
-        mut fill_h: F,
-    ) where
-        F: FnMut(usize, &mut [u16], &FilterTable),
-    {
-        debug_assert_eq!(self.channels, 1);
+    /// Returns the source rows that destination row `dst_y` is made of.
+    pub(crate) fn source_rows(&self, dst_y: usize) -> Range<usize> {
         let tap = self.v_table.taps[dst_y];
         let start = tap.start as usize;
-        let len = tap.len as usize;
+        start..start + tap.len as usize
+    }
+
+    /// Returns whether source row `src_y` is cached.
+    pub(crate) fn contains_row(&self, src_y: usize) -> bool {
+        self.ring_src_y[src_y % self.ring_src_y.len()] == src_y
+    }
+
+    /// Horizontally filters and caches source row `src_y`.
+    pub(crate) fn store_row(&mut self, src_y: usize, src: &[u8]) {
+        let slot = src_y % self.ring_src_y.len();
+        let base = slot * self.ring_stride;
+        let row = &mut self.ring[base..base + self.row_len];
+        self.ring_src_y[slot] = src_y;
+        if self.channels == 4 {
+            scale_h_rgba_to_u16_scalar(src, row, &self.h_table);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(filter) = &self.h_avx2 {
+            // SAFETY: `h_avx2` is only set if the CPU supports AVX2.
+            unsafe { filter.apply(src, row) };
+            return;
+        }
+        scale_h_u8_to_u16_scalar(src, row, &self.h_table);
+    }
+
+    /// Finds the cached rows of `dst_y`.
+    fn select_rows(&mut self, dst_y: usize) {
         let ring_size = self.ring_src_y.len();
         self.slot_indices.clear();
-
-        for k in 0..len {
-            let sy = start + k;
-            let slot = sy % ring_size;
-            if self.ring_src_y[slot] != sy {
-                let base = slot * self.ring_stride;
-                fill_h(sy, &mut self.ring[base..base + self.row_len], &self.h_table);
-                self.ring_src_y[slot] = sy;
-            }
-            self.slot_indices.push(slot);
+        for src_y in self.source_rows(dst_y) {
+            debug_assert!(self.contains_row(src_y), "source row {src_y} isn't cached");
+            self.slot_indices.push(src_y % ring_size);
         }
+    }
 
-        let weights = self.v_table.weights_for(tap);
+    /// Produces one single-channel destination row from cached source rows.
+    pub(crate) fn produce_u8_row(&mut self, dst_y: usize, dst: &mut [u8]) {
+        debug_assert_eq!(self.channels, 1);
+        self.produce_row(dst_y, dst);
+    }
+
+    /// Produces one packed 4-channel RGBA/BGRA destination row from cached source rows.
+    pub(crate) fn produce_rgba_row(&mut self, dst_y: usize, dst: &mut [u8], swap_rb: bool) {
+        debug_assert_eq!(self.channels, 4);
+        if !swap_rb {
+            self.produce_row(dst_y, dst);
+            return;
+        }
+        self.select_rows(dst_y);
+        let weights = self.v_table.weights_for(self.v_table.taps[dst_y]);
+        scale_v_u16_to_rgba_swapped_scalar(
+            &self.ring,
+            self.ring_stride,
+            &self.slot_indices,
+            weights,
+            dst,
+        );
+    }
+
+    fn produce_row(&mut self, dst_y: usize, dst: &mut [u8]) {
+        self.select_rows(dst_y);
+        let weights = self.v_table.weights_for(self.v_table.taps[dst_y]);
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: caller checked `is_x86_feature_detected!("avx2")`.
+        if self.use_avx2 {
+            // SAFETY: `use_avx2` is only true if the CPU supports AVX2.
             unsafe {
                 super::simd_x86::scale_v_u16_to_u8_avx2(
                     &self.ring,
@@ -383,7 +428,6 @@ impl RingBufferScaler {
             }
             return;
         }
-        let _ = use_avx2;
         scale_v_u16_to_u8_scalar(
             &self.ring,
             self.ring_stride,
@@ -392,61 +436,31 @@ impl RingBufferScaler {
             dst,
         );
     }
+}
 
-    /// Produces one packed 4-channel RGBA/BGRA destination row, invoking
-    /// `fill_h(src_y, ring_row, &h_table)` on cache misses.
-    pub(crate) fn produce_rgba_row<F>(
-        &mut self,
-        dst_y: usize,
-        dst: &mut [u8],
-        swap_rb: bool,
-        use_avx2: bool,
-        mut fill_h: F,
-    ) where
-        F: FnMut(usize, &mut [u16], &FilterTable),
-    {
-        debug_assert_eq!(self.channels, 4);
-        let tap = self.v_table.taps[dst_y];
-        let start = tap.start as usize;
-        let len = tap.len as usize;
-        let ring_size = self.ring_src_y.len();
-        self.slot_indices.clear();
-
-        for k in 0..len {
-            let sy = start + k;
-            let slot = sy % ring_size;
-            if self.ring_src_y[slot] != sy {
-                let base = slot * self.ring_stride;
-                fill_h(sy, &mut self.ring[base..base + self.row_len], &self.h_table);
-                self.ring_src_y[slot] = sy;
-            }
-            self.slot_indices.push(slot);
+/// Lets the scalers of the Y, U, and V planes cache the same source rows, for sources whose rows
+/// are converted for all planes at once.
+///
+/// `luma_rows` is the number of luma rows per chroma row in the destination.
+pub(crate) fn share_source_rows(
+    y: &mut RingBufferScaler,
+    u: &mut RingBufferScaler,
+    v: &mut RingBufferScaler,
+    luma_rows: usize,
+) {
+    // Keeps everything from the first to the last row that one chroma row and its luma rows need.
+    let mut rows = 0;
+    for (chroma_y, luma) in (0..y.v_table.dst_len).step_by(luma_rows).enumerate() {
+        let mut needed = u.source_rows(chroma_y);
+        for dst_y in luma..(luma + luma_rows).min(y.v_table.dst_len) {
+            let luma_rows = y.source_rows(dst_y);
+            needed.start = needed.start.min(luma_rows.start);
+            needed.end = needed.end.max(luma_rows.end);
         }
-
-        let weights = self.v_table.weights_for(tap);
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 && !swap_rb {
-            // SAFETY: caller checked `is_x86_feature_detected!("avx2")`.
-            unsafe {
-                super::simd_x86::scale_v_u16_to_u8_avx2(
-                    &self.ring,
-                    self.ring_stride,
-                    &self.slot_indices,
-                    weights,
-                    dst,
-                );
-            }
-            return;
-        }
-        let _ = use_avx2;
-        scale_v_u16_to_rgba_scalar(
-            &self.ring,
-            self.ring_stride,
-            &self.slot_indices,
-            weights,
-            dst,
-            swap_rb,
-        );
+        rows = rows.max(needed.len());
+    }
+    for scaler in [y, u, v] {
+        scaler.set_ring_size(rows);
     }
 }
 
@@ -474,6 +488,7 @@ mod tests {
                 2.0,
                 ScaleFilter::Bilinear,
                 channels,
+                false,
             );
             let row_len = dst_w * channels;
             assert!(scaler.ring_stride >= row_len);
@@ -487,6 +502,44 @@ mod tests {
                 scaler.ring.len(),
                 scaler.ring_src_y.len() * scaler.ring_stride
             );
+        }
+    }
+
+    #[test]
+    fn shared_rows_stay_cached_until_unused() {
+        for filter in [ScaleFilter::Bilinear, ScaleFilter::FastBilinear] {
+            for (src_h, dst_h) in [(1440, 1080), (2160, 1080), (1080, 1440), (101, 7), (7, 101)] {
+                for luma_rows in [1, 2] {
+                    let new = |rows: usize, ratio: f64| {
+                        RingBufferScaler::new(8, src_h, 8, rows, 1.0, ratio, filter, 1, false)
+                    };
+                    let ratio = src_h as f64 / dst_h as f64;
+                    let mut y = new(dst_h, ratio);
+                    let mut u = new(dst_h.div_ceil(luma_rows), ratio * luma_rows as f64);
+                    let mut v = u.clone();
+                    share_source_rows(&mut y, &mut u, &mut v, luma_rows);
+
+                    let mut loaded = vec![0; src_h];
+                    let mut load = |rows: Range<usize>, y: &mut RingBufferScaler| {
+                        for sy in rows {
+                            if !y.contains_row(sy) {
+                                y.store_row(sy, &[0; 8]);
+                                loaded[sy] += 1;
+                            }
+                        }
+                    };
+                    for cy in 0..dst_h.div_ceil(luma_rows) {
+                        for dst_y in cy * luma_rows..((cy + 1) * luma_rows).min(dst_h) {
+                            load(y.source_rows(dst_y), &mut y);
+                        }
+                        load(u.source_rows(cy), &mut y);
+                    }
+                    assert!(
+                        loaded.iter().all(|&count| count <= 1),
+                        "{filter:?} {src_h}->{dst_h} loads a row twice"
+                    );
+                }
+            }
         }
     }
 

@@ -6,8 +6,8 @@ use super::display::{Buffer, Config, Context, Display};
 use super::ffi::*;
 use super::surface::{PooledSurface, SurfaceFrame, SurfacePool};
 use crate::codec::{Codec, DecodedFrame, VideoDecoder};
+use crate::common::DecoderConfig;
 use crate::error::{Error, Result};
-use crate::hardware::DecoderConfig;
 
 mod av1;
 mod h264;
