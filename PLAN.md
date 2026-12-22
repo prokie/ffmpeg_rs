@@ -99,8 +99,9 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - Tuning for ultra low latency is not supported on Pascal, so low latency is used.
   - Only 8 encoders can exist at the same time in all processes. More fail with `VK_ERROR_TOO_MANY_OBJECTS`.
   - The HEVC encoder ignores the minimum QP and spends up to 1.7 kB on each static picture, also when FFmpeg uses it.
+- **Validation:** all tests run without errors under `VK_LAYER_KHRONOS_validation` 1.3.275. Its synchronization checks don't track waiting for timeline semaphores, so they report `WRITE_AFTER_WRITE` for the download buffer and `WRITE_AFTER_READ` for the source of encoders. Both disappear if `vkQueueWaitIdle` is called too.
 - **Open:**
-  - Only tested on a GeForce GTX 1070 with driver 580.196.11, and never with Vulkan's validation layers. Newer NVIDIA GPUs and other vendors never ran it.
+  - Only tested on a GeForce GTX 1070 with driver 580.196.11. Newer NVIDIA GPUs and other vendors never ran it.
   - There is no DMA-BUF import or export, so pictures always pass through the CPU, which also converts them.
   - AV1 is missing. It needs a newer GPU to test: RTX 30 for decoding, RTX 40 for encoding.
 
@@ -148,6 +149,6 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - Keyframes have a QP of at most 32. With detailed text, they can be 30 times as large as the average frame. The bitrate is accurate over time.
 - **Speed** at 1080p (Ryzen 5 8600G): H.264 encoding 4.4 ms with 4 slices, H.264 decoding 4.9 ms, and AV1 decoding 1.3 ms.
 - **Open:**
-  - On Linux, the software fallbacks were only tested without the assembly code of `rav1d`, because the machine had no NASM. In debug builds without it, `rav1d` can abort because of its own check for overlapping memory accesses.
+  - `rav1d` always uses its assembly code. Without it, debug builds can abort because of its own check for overlapping memory accesses.
   - `build.rs` hides the symbols of the software fallbacks on Linux, because FFmpeg would otherwise use them instead of its own dav1d and OpenH264. A program that links both needs `-Wl,--exclude-libs,ALL` too.
   - Not covered without FFmpeg: software AV1 and HEVC encoding, software HEVC decoding, 4:4:4 video, and AV1 on NVIDIA GPUs on Linux.
