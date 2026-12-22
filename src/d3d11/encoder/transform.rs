@@ -117,7 +117,12 @@ impl Transform {
             // These are the default of some encoders, which then don't have the setting.
             let _ = self.set(&setting, value);
         }
-        if config.codec != Codec::Av1 {
+        if config.codec == Codec::Av1 {
+            // The fastest setting. By default, AMD's encoder takes twice as long for at most 0.2 dB,
+            // which is too slow for 60 frames per second. Other codecs lose more quality, and are
+            // hardly faster.
+            let _ = self.set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::u32(0));
+        } else {
             // Without a limit, static pictures at high bitrates are refined forever. Better values
             // than this make no visible difference. AV1 has a different scale.
             let _ = self.set(&CODECAPI_AVEncVideoMinQP, VARIANT::u32(12));

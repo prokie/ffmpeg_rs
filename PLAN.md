@@ -150,14 +150,16 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 - **Bugs in AMD's driver** (FFmpeg shows the first and the last one as well, the second one was not tried with it):
   - Decoders for different codecs in one process disturb each other if one of them is for AV1: all later pictures of a decoder can be missing without an error or status report. Encoders and other processes are not affected. Tests therefore never use decoders for different codecs at the same time.
   - Releasing an AV1 decoder can have the same effect on other AV1 decoders, also on those that are created later. The cause is unknown. Kept decoders don't affect other codecs: `tests/d3d11/order.rs` checks this, and fails if AV1 decoders are released while the tests in `texture.rs` run at the same time. Locks, flushing, and waiting for the GPU don't help, so AV1 decoders are never released on AMD, but reused for videos of the same size (`src/d3d11/decoder/pool.rs`). Each one keeps up to 37 MB (720p), 49 MB (1080p), or 74 MB (4K) of GPU memory until the process ends.
+  - Two test programs (ours or those of `entmoot-video`) that use the GPU at the same time often decode wrong pictures, also with FFmpeg alone. The cause is unknown: two programs that each decode one codec don't disturb each other. Run GPU tests one after the other.
   - Each H.264 and HEVC encoder leaves three handles open.
   - The first two were only seen with Adrenalin 26.12.1 (32.0.32031), the only tested version. Users report that videos repeat old frames with it on RDNA 3, and not with 26.11.2. This may be the same bug, so test other versions.
+- **Speed:** AMD's AV1 encoder uses the fastest setting (`AVEncCommonQualityVsSpeed`), because it takes 14 ms per 1080p frame by default and 7 ms with it. In `entmoot-video` at 60 fps, encoding still takes about twice as long as with FFmpeg's AMF encoders (1080p from CPU memory: H.264 8.5 instead of 4.5 ms, HEVC 4.9 instead of 2.7 ms, AV1 8.3 instead of 2.4 ms). The cause is open.
 - **Inaccurate bitrate:** AMD's HEVC encoder exceeds 500 kbit/s by up to 15 % with all settings, so tests allow 25 % (`MAX_BITRATE_RATIO`).
 
 ### Phase 5 — Software Fallbacks & Entmoot Integration (In Progress)
 - [x] Vectorize CPU downscaling (see Phase 1).
 - [x] Integrate existing software fallbacks (`rav1d` for AV1 decode, `openh264` for H.264 fallback).
-- [ ] Plug into `entmoot-video`'s `VideoEncoder` / `VideoDecoder` traits, next to FFmpeg.
+- [x] Plug into `entmoot-video`'s `VideoEncoder` / `VideoDecoder` traits, next to FFmpeg (its features `ffmpeg-rs` and `ffmpeg-rs-software`, off by default).
 - [ ] Run end-to-end quality, latency, and soak benchmarks against `entmoot-video`.
 - [ ] Gate FFmpeg off by default.
 - **Decisions:**
@@ -169,6 +171,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - B-frames are decoded wrongly with temporal direct prediction, and with deblocking of 8x8 transforms, so they are rejected. `entmoot-video` never sends any.
   - Pictures are delayed unless the profile is Scalable Baseline, and `FlushFrame` leaks them. The SPS is therefore rewritten with that profile, which has the same syntax as High.
   - Scaling lists are only updated if the PPS gets another identifier, so a new decoder is created if a keyframe replaces parameter sets.
+  - Unless a minimum QP is set, the maximum is 42 instead of 51. Noise then needed 6 times the bitrate.
   - Frame rates above 60 are encoded as 60, so the bitrate is scaled down for them.
   - Keyframes have a QP of at most 32. With detailed text, they can be 30 times as large as the average frame. The bitrate is accurate over time.
 - **Speed** at 1080p (Ryzen 5 8600G): H.264 encoding 4.4 ms with 4 slices, H.264 decoding 4.9 ms, and AV1 decoding 1.3 ms.

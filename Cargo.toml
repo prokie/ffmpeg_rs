@@ -3,11 +3,14 @@ name = "ffmpeg_rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
+description = "BT.709 color conversion and H.264, HEVC, and AV1 encoding and decoding without FFmpeg"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/prokie/ffmpeg_rs"
 
 [features]
 default = []
 # Links system FFmpeg (libavcodec, libavutil, libswscale) on Linux and Windows as a test reference oracle.
-ffmpeg-oracle = []
+ffmpeg-oracle = ["dep:bindgen", "dep:pkg-config"]
 # Decodes AV1 on the CPU. Building it for x86 requires NASM in `PATH`.
 software-av1 = ["dep:rav1d"]
 # Encodes and decodes H.264 on the CPU. Building it requires a C++ compiler, and NASM for good speed.
@@ -30,10 +33,11 @@ ffmpeg_rs = { path = ".", features = [
 ] }
 
 [build-dependencies]
+# Only for `ffmpeg-oracle`.
 bindgen = { version = "0.73.2", default-features = false, features = [
     "runtime",
-] }
-pkg-config = "0.3.34"
+], optional = true }
+pkg-config = { version = "0.3.34", optional = true }
 
 [profile.dev]
 # Tests compare many pixels. Overflow checks and debug assertions stay enabled.

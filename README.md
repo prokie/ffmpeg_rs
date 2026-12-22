@@ -2,6 +2,15 @@
 
 Focused pure-Rust replacement for the FFmpeg parts `entmoot-video` needs: limited-range BT.709 color conversion/scaling and hardware H.264/HEVC/AV1 codecs (VA-API and Vulkan Video on Linux, Direct3D 11 and Media Foundation on Windows). See [PLAN.md](PLAN.md) for the roadmap.
 
+## Usage
+
+The crate is not on crates.io. Pin a commit, because the API still changes:
+
+```toml
+[dependencies]
+ffmpeg_rs = { git = "https://github.com/prokie/ffmpeg_rs", rev = "<commit>" }
+```
+
 ## Hardware Encoding & Decoding
 
 ```rust
@@ -101,3 +110,7 @@ Explicitly passing `--features ffmpeg-oracle` does the same:
 ```sh
 cargo run --release --features ffmpeg-oracle --example bench_scaler
 ```
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.

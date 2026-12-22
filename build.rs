@@ -1,3 +1,7 @@
+//! Generates the FFmpeg bindings for the feature `ffmpeg-oracle`. Other builds need nothing.
+
+#![cfg_attr(not(feature = "ffmpeg-oracle"), allow(dead_code))]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,10 +17,15 @@ const LIBRARIES: [(&str, (u32, u32)); 3] = [
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    #[cfg(feature = "ffmpeg-oracle")]
+    generate_bindings();
+}
 
-    let oracle_enabled = env::var_os("CARGO_FEATURE_FFMPEG_ORACLE").is_some();
+/// Links FFmpeg and generates bindings for the functions that the oracle uses.
+#[cfg(feature = "ffmpeg-oracle")]
+fn generate_bindings() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if !oracle_enabled || !matches!(&*target_os, "linux" | "windows") {
+    if !matches!(&*target_os, "linux" | "windows") {
         return;
     }
     let has_software = ["CARGO_FEATURE_SOFTWARE_AV1", "CARGO_FEATURE_SOFTWARE_H264"]
@@ -158,6 +167,7 @@ fn main() {
 }
 
 /// Finds FFmpeg with `pkg-config`, which also tells Cargo to link it.
+#[cfg(feature = "ffmpeg-oracle")]
 fn probe_pkg_config() -> Vec<PathBuf> {
     let mut include_paths = Vec::new();
     for (lib_name, (major, minor)) in LIBRARIES {

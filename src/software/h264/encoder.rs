@@ -202,6 +202,9 @@ impl Session {
         parameters.fMaxFrameRate = frame_rate;
         parameters.iTargetBitrate = bitrate;
         parameters.iRCMode = RC_BITRATE_MODE;
+        // Without a minimum, the maximum is only 42, which exceeds the bitrate for noisy pictures.
+        parameters.iMinQp = 12;
+        parameters.iMaxQp = 51;
         // Every frame has to result in a packet.
         parameters.bEnableFrameSkip = false;
         parameters.iComplexityMode = LOW_COMPLEXITY;

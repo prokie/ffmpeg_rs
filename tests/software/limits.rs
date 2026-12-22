@@ -3,7 +3,7 @@
 use ffmpeg_rs::bitstream::{h264, nal_units};
 use ffmpeg_rs::ffmpeg_oracle::EncoderOptions;
 use ffmpeg_rs::software::{Decoder, DecoderConfig, Encoder, EncoderConfig, decoders, encoders};
-use ffmpeg_rs::{Codec, EncodedPacket, Error, PixelFormat, VideoDecoder, VideoEncoder};
+use ffmpeg_rs::{Codec, CpuFrame, EncodedPacket, Error, PixelFormat, VideoDecoder, VideoEncoder};
 
 use crate::common::{DEFAULTS, clip, encode};
 use crate::encode::{CONFIG, camera_clip, decode_all, encode_all, psnr};
@@ -163,6 +163,40 @@ fn quality_is_similar_to_x264() {
         "{info}"
     );
     assert!(sizes[0] as f64 <= sizes[1] as f64 * 1.15, "{info}");
+}
+
+/// By default, OpenH264 does not compress pictures enough for this.
+#[test]
+fn noise_does_not_exceed_the_bitrate() {
+    let (width, height) = (640, 360);
+    let mut encoder = Encoder::new(EncoderConfig {
+        width,
+        height,
+        bitrate: 12_000_000,
+        keyframe_interval: None,
+        ..CONFIG
+    })
+    .unwrap();
+    let mut state = 1u32;
+    let mut bytes_per_second = |encoder: &mut Encoder| -> f64 {
+        let sizes = (0..90).map(|i| {
+            let mut frame = CpuFrame::new(width, height, PixelFormat::Nv12).unwrap();
+            for value in frame.plane_mut(0) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *value = (state >> 24) as u8;
+            }
+            frame.plane_mut(1).fill(128);
+            (i, encoder.encode(&frame.as_ref(), 0).unwrap().data.len())
+        });
+        // The first pictures are larger until the encoder has adapted.
+        let settled: usize = sizes.filter(|(i, _)| *i >= 30).map(|(_, size)| size).sum();
+        settled as f64 / 60.0 * f64::from(CONFIG.frame_rate)
+    };
+    for bitrate in [12_000_000, 4_000_000] {
+        encoder.set_bitrate(bitrate).unwrap();
+        let ratio = bytes_per_second(&mut encoder) * 8.0 / f64::from(bitrate);
+        assert!(ratio > 0.6 && ratio < 1.15, "{bitrate}: {ratio}");
+    }
 }
 
 /// OpenH264 only knows frame rates up to 60.
