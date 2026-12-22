@@ -196,9 +196,11 @@ pub(crate) fn scale_h_rgba_to_u16_scalar(src: &[u8], dst: &mut [u16], table: &Fi
     }
 }
 
-/// Vertically filters cached intermediate `u16` rows into a destination `u8` row.
+/// Vertically filters cached intermediate `u16` rows from a flat row-major buffer (with
+/// `ring_stride` elements between rows) into a destination `u8` row.
 pub(crate) fn scale_v_u16_to_u8_scalar(
-    ring: &[Vec<u16>],
+    ring: &[u16],
+    ring_stride: usize,
     ring_slots: &[usize],
     weights: &[i16],
     dst: &mut [u8],
@@ -207,7 +209,7 @@ pub(crate) fn scale_v_u16_to_u8_scalar(
     let round = 1i32 << 19;
     match weights.len() {
         1 => {
-            let r0 = &ring[ring_slots[0]];
+            let r0 = &ring[ring_slots[0] * ring_stride..][..width];
             let w0 = i32::from(weights[0]);
             for x in 0..width {
                 let sum = i32::from(r0[x]) * w0;
@@ -215,8 +217,8 @@ pub(crate) fn scale_v_u16_to_u8_scalar(
             }
         }
         2 => {
-            let r0 = &ring[ring_slots[0]];
-            let r1 = &ring[ring_slots[1]];
+            let r0 = &ring[ring_slots[0] * ring_stride..][..width];
+            let r1 = &ring[ring_slots[1] * ring_stride..][..width];
             let w0 = i32::from(weights[0]);
             let w1 = i32::from(weights[1]);
             for x in 0..width {
@@ -228,7 +230,7 @@ pub(crate) fn scale_v_u16_to_u8_scalar(
             for (x, out) in dst.iter_mut().enumerate().take(width) {
                 let mut sum = 0i32;
                 for k in 0..n {
-                    sum += i32::from(ring[ring_slots[k]][x]) * i32::from(weights[k]);
+                    sum += i32::from(ring[ring_slots[k] * ring_stride + x]) * i32::from(weights[k]);
                 }
                 *out = ((sum + round) >> 20).clamp(0, 255) as u8;
             }
@@ -236,9 +238,11 @@ pub(crate) fn scale_v_u16_to_u8_scalar(
     }
 }
 
-/// Vertically filters cached packed 4-channel `u16` rows into `BGRA`/`RGBA`, optionally swapping R and B.
+/// Vertically filters cached packed 4-channel `u16` rows from a flat row-major buffer (with
+/// `ring_stride` elements between rows) into `BGRA`/`RGBA`, optionally swapping R and B.
 pub(crate) fn scale_v_u16_to_rgba_scalar(
-    ring: &[Vec<u16>],
+    ring: &[u16],
+    ring_stride: usize,
     ring_slots: &[usize],
     weights: &[i16],
     dst: &mut [u8],
@@ -250,11 +254,12 @@ pub(crate) fn scale_v_u16_to_rgba_scalar(
         for x in 0..(width * 4) {
             let mut sum = 0i32;
             for (&slot, &w) in ring_slots.iter().zip(weights.iter()) {
-                sum += i32::from(ring[slot][x]) * i32::from(w);
+                sum += i32::from(ring[slot * ring_stride + x]) * i32::from(w);
             }
             dst[x] = ((sum + round) >> 20).clamp(0, 255) as u8;
         }
     } else {
+        let row_len = width * 4;
         for px in 0..width {
             let base = px * 4;
             let mut s0 = 0i32;
@@ -262,7 +267,7 @@ pub(crate) fn scale_v_u16_to_rgba_scalar(
             let mut s2 = 0i32;
             let mut s3 = 0i32;
             for (&slot, &w) in ring_slots.iter().zip(weights.iter()) {
-                let row = &ring[slot];
+                let row = &ring[slot * ring_stride..slot * ring_stride + row_len];
                 let wi = i32::from(w);
                 s0 += i32::from(row[base]) * wi;
                 s1 += i32::from(row[base + 1]) * wi;
@@ -277,7 +282,7 @@ pub(crate) fn scale_v_u16_to_rgba_scalar(
     }
 }
 
-/// Streaming separable scaler caching horizontally filtered rows in a ring buffer.
+/// Streaming separable scaler caching horizontally filtered rows in a flat ring buffer.
 ///
 /// Each source row is horizontally filtered at most once as destination rows advance top-to-bottom.
 #[derive(Debug, Clone)]
@@ -285,7 +290,9 @@ pub(crate) struct RingBufferScaler {
     pub(crate) h_table: FilterTable,
     pub(crate) v_table: FilterTable,
     channels: usize,
-    ring: Vec<Vec<u16>>,
+    ring: Vec<u16>,
+    row_len: usize,
+    ring_stride: usize,
     ring_src_y: Vec<usize>,
     slot_indices: Vec<usize>,
 }
@@ -306,7 +313,13 @@ impl RingBufferScaler {
         let v_table = FilterTable::new(src_h, dst_h, ratio_y, filter);
         let ring_size = v_table.max_taps;
         let row_len = dst_w * channels;
-        let ring = (0..ring_size).map(|_| vec![0u16; row_len]).collect();
+        // Pad to an odd multiple of 32 u16s (64 bytes) for 32-byte AVX2 row alignment
+        // while avoiding power-of-two / 4 KiB L1D cache-set aliasing across rows.
+        let mut ring_stride = row_len.next_multiple_of(32);
+        if ring_stride > 0 && ring_stride.is_multiple_of(64) {
+            ring_stride += 32;
+        }
+        let ring = vec![0u16; ring_size * ring_stride];
         let ring_src_y = vec![usize::MAX; ring_size];
         let slot_indices = Vec::with_capacity(ring_size);
         Self {
@@ -314,6 +327,8 @@ impl RingBufferScaler {
             v_table,
             channels,
             ring,
+            row_len,
+            ring_stride,
             ring_src_y,
             slot_indices,
         }
@@ -339,14 +354,15 @@ impl RingBufferScaler {
         let tap = self.v_table.taps[dst_y];
         let start = tap.start as usize;
         let len = tap.len as usize;
-        let ring_size = self.ring.len();
+        let ring_size = self.ring_src_y.len();
         self.slot_indices.clear();
 
         for k in 0..len {
             let sy = start + k;
             let slot = sy % ring_size;
             if self.ring_src_y[slot] != sy {
-                fill_h(sy, &mut self.ring[slot], &self.h_table);
+                let base = slot * self.ring_stride;
+                fill_h(sy, &mut self.ring[base..base + self.row_len], &self.h_table);
                 self.ring_src_y[slot] = sy;
             }
             self.slot_indices.push(slot);
@@ -359,6 +375,7 @@ impl RingBufferScaler {
             unsafe {
                 super::simd_x86::scale_v_u16_to_u8_avx2(
                     &self.ring,
+                    self.ring_stride,
                     &self.slot_indices,
                     weights,
                     dst,
@@ -367,7 +384,13 @@ impl RingBufferScaler {
             return;
         }
         let _ = use_avx2;
-        scale_v_u16_to_u8_scalar(&self.ring, &self.slot_indices, weights, dst);
+        scale_v_u16_to_u8_scalar(
+            &self.ring,
+            self.ring_stride,
+            &self.slot_indices,
+            weights,
+            dst,
+        );
     }
 
     /// Produces one packed 4-channel RGBA/BGRA destination row, invoking
@@ -386,14 +409,15 @@ impl RingBufferScaler {
         let tap = self.v_table.taps[dst_y];
         let start = tap.start as usize;
         let len = tap.len as usize;
-        let ring_size = self.ring.len();
+        let ring_size = self.ring_src_y.len();
         self.slot_indices.clear();
 
         for k in 0..len {
             let sy = start + k;
             let slot = sy % ring_size;
             if self.ring_src_y[slot] != sy {
-                fill_h(sy, &mut self.ring[slot], &self.h_table);
+                let base = slot * self.ring_stride;
+                fill_h(sy, &mut self.ring[base..base + self.row_len], &self.h_table);
                 self.ring_src_y[slot] = sy;
             }
             self.slot_indices.push(slot);
@@ -406,6 +430,7 @@ impl RingBufferScaler {
             unsafe {
                 super::simd_x86::scale_v_u16_to_u8_avx2(
                     &self.ring,
+                    self.ring_stride,
                     &self.slot_indices,
                     weights,
                     dst,
@@ -414,6 +439,117 @@ impl RingBufferScaler {
             return;
         }
         let _ = use_avx2;
-        scale_v_u16_to_rgba_scalar(&self.ring, &self.slot_indices, weights, dst, swap_rb);
+        scale_v_u16_to_rgba_scalar(
+            &self.ring,
+            self.ring_stride,
+            &self.slot_indices,
+            weights,
+            dst,
+            swap_rb,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_stride_aligned_and_avoids_4k_aliasing() {
+        for &(dst_w, channels) in &[
+            (1, 1),
+            (15, 1),
+            (16, 1),
+            (1920, 1),
+            (2048, 1),
+            (512, 4),
+            (1366, 4),
+        ] {
+            let scaler = RingBufferScaler::new(
+                dst_w,
+                64,
+                dst_w,
+                32,
+                1.0,
+                2.0,
+                ScaleFilter::Bilinear,
+                channels,
+            );
+            let row_len = dst_w * channels;
+            assert!(scaler.ring_stride >= row_len);
+            assert_eq!(scaler.ring_stride % 32, 0, "rows must be 32-byte aligned");
+            assert_ne!(
+                scaler.ring_stride % 64,
+                0,
+                "stride should be an odd multiple of 32 u16s to avoid 4 KiB set aliasing"
+            );
+            assert_eq!(
+                scaler.ring.len(),
+                scaler.ring_src_y.len() * scaler.ring_stride
+            );
+        }
+    }
+
+    #[test]
+    fn scale_v_u16_to_u8_strided_avx2_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        let num_slots = 6usize;
+        for &(width, n_taps) in &[
+            (0usize, 2usize),
+            (1, 1),
+            (15, 3),
+            (16, 4),
+            (37, 5),
+            (64, 2),
+            (133, 6),
+        ] {
+            let mut stride = width.next_multiple_of(32);
+            if stride > 0 && stride.is_multiple_of(64) {
+                stride += 32;
+            }
+            let stride = stride.max(1);
+            // Fill padding with a sentinel value so any out-of-row read would perturb output.
+            let mut ring = vec![16_384u16; num_slots * stride];
+            for slot in 0..num_slots {
+                for x in 0..width {
+                    ring[slot * stride + x] = (((slot * 313 + x * 17) % 256) * 64) as u16;
+                }
+            }
+            let slots: Vec<usize> = (0..n_taps).map(|k| (k * 5 + 1) % num_slots).collect();
+            let weights: Vec<i16> = (0..n_taps)
+                .map(|k| match n_taps {
+                    1 => 16_384,
+                    _ if k + 1 == n_taps => {
+                        let sum: i32 = (0..k).map(|i| 16_384 / n_taps as i32 - (i as i32)).sum();
+                        (16_384 - sum) as i16
+                    }
+                    _ => (16_384 / n_taps as i32 - (k as i32)) as i16,
+                })
+                .collect();
+
+            let mut scalar_dst = vec![0xAAu8; width];
+            scale_v_u16_to_u8_scalar(&ring, stride, &slots, &weights, &mut scalar_dst);
+
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 {
+                let mut avx2_dst = vec![0x55u8; width];
+                // SAFETY: guarded by `is_x86_feature_detected!("avx2")`.
+                unsafe {
+                    super::super::simd_x86::scale_v_u16_to_u8_avx2(
+                        &ring,
+                        stride,
+                        &slots,
+                        &weights,
+                        &mut avx2_dst,
+                    );
+                }
+                assert_eq!(avx2_dst, scalar_dst, "width={width}, n_taps={n_taps}");
+            }
+            let _ = has_avx2;
+        }
     }
 }

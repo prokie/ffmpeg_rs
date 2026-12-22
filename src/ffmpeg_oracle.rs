@@ -2,7 +2,6 @@
 
 use std::ffi::c_int;
 use std::ptr;
-use std::sync::Once;
 
 use crate::frame::{CpuFrameMut, CpuFrameRef, PixelFormat};
 
@@ -18,7 +17,12 @@ pub mod raw {
     include!(concat!(env!("OUT_DIR"), "/ffmpeg_bindings.rs"));
 }
 
-static LOG_INIT: Once = Once::new();
+mod codec;
+mod trace;
+
+pub use codec::{EncoderOptions, OracleDecoder, OracleEncoder, picture_numbers};
+pub(crate) use trace::record_element;
+pub use trace::{SyntaxElement, capture_log, record_syntax, silence_logs, trace_headers};
 
 /// Reference `libswscale` flags for accurate limited-range BT.709 comparison.
 pub const SWS_REFERENCE_FLAGS: c_int = raw::FFMPEG_RS_SWS_BILINEAR
@@ -34,16 +38,6 @@ pub const SWS_BOX_REFERENCE_FLAGS: c_int = raw::FFMPEG_RS_SWS_AREA
     | raw::FFMPEG_RS_SWS_ACCURATE_RND
     | raw::FFMPEG_RS_SWS_FULL_CHR_H_INT
     | raw::FFMPEG_RS_SWS_FULL_CHR_H_INP;
-
-/// Silences FFmpeg's C stderr logging once per process.
-pub fn silence_logs() {
-    LOG_INIT.call_once(|| {
-        // SAFETY: `av_log_set_level` is safe to invoke once before codec operations.
-        unsafe {
-            raw::av_log_set_level(raw::AV_LOG_QUIET as c_int);
-        }
-    });
-}
 
 fn unpack_version(version: u32) -> (u32, u32, u32) {
     (version >> 16, (version >> 8) & 0xff, version & 0xff)

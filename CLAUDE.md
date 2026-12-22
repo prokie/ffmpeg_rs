@@ -5,8 +5,11 @@ Be concise.
 `ffmpeg_rs` is a focused Rust library replacing the FFmpeg pieces `entmoot-video` needs: BT.709 color conversion/scaling, hardware H.264/HEVC/AV1 encode/decode, and minimal software fallbacks. The roadmap and scope are in `PLAN.md`.
 
 - `src/lib.rs` — public library entry point.
-- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for Linux system FFmpeg (`#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]`).
+- `src/codec.rs` — packet and frame types shared by all codecs.
+- `src/bitstream/{h264,hevc,av1}/` — header parsers/writers and DPBs. `syntax.rs` defines the `Syntax` trait: each header has one function that both parses and writes it.
+- `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for Linux system FFmpeg (`#[cfg(all(feature = "ffmpeg-oracle", target_os = "linux"))]`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
 - `tests/ffmpeg_compare.rs` — differential comparison tests and pixel/PSNR helpers.
+- `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode VA-API streams only through `common::encode`, which keeps hardware encoders from running at the same time.
 - `build.rs` & `wrapper.h` — generates allowlisted `bindgen` bindings only when `ffmpeg-oracle` is enabled on Linux.
 
 ## Architecture rules

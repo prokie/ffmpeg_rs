@@ -21,3 +21,11 @@ bindgen = { version = "0.73.2", default-features = false, features = [
     "runtime",
 ] }
 pkg-config = "0.3.34"
+
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

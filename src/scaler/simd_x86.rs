@@ -783,23 +783,34 @@ pub(crate) unsafe fn swap_rb_row_avx2(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Vertically filters cached intermediate `u16` rows into a destination `u8` row using AVX2.
+/// Vertically filters cached intermediate `u16` rows from a flat row-major buffer (with
+/// `ring_stride` elements between rows) into a destination `u8` row using AVX2.
 ///
 /// # Safety
 ///
 /// Caller must ensure the `avx2` target feature is supported at runtime.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn scale_v_u16_to_u8_avx2(
-    ring: &[Vec<u16>],
+    ring: &[u16],
+    ring_stride: usize,
     ring_slots: &[usize],
     weights: &[i16],
     dst: &mut [u8],
 ) {
     let width = dst.len();
+    if width == 0 {
+        return;
+    }
     let simd_w = width & !15;
     let n_taps = weights.len();
-    // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`, and all
-    // pointer loads/stores stay within `[x..x+16]` for every row of length `>= width`.
+    assert!(ring_stride >= width);
+    assert!(ring_slots.len() >= n_taps);
+    let num_slots = ring.len() / ring_stride;
+    assert!(ring_slots[..n_taps].iter().all(|&slot| slot < num_slots));
+    let ring_ptr = ring.as_ptr();
+    // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`. The assertions
+    // above guarantee `slot < num_slots` for every tap in `0..n_taps` and
+    // `x + 16 <= width <= ring_stride` for all SIMD loads/stores.
     unsafe {
         let round = _mm256_set1_epi32(1 << 19);
         let mut x = 0usize;
@@ -808,8 +819,9 @@ pub(crate) unsafe fn scale_v_u16_to_u8_avx2(
             let mut acc_hi = round;
             let mut k = 0usize;
             while k + 1 < n_taps {
-                let r0 = _mm256_loadu_si256(ring[ring_slots[k]].as_ptr().add(x).cast());
-                let r1 = _mm256_loadu_si256(ring[ring_slots[k + 1]].as_ptr().add(x).cast());
+                let r0 = _mm256_loadu_si256(ring_ptr.add(ring_slots[k] * ring_stride + x).cast());
+                let r1 =
+                    _mm256_loadu_si256(ring_ptr.add(ring_slots[k + 1] * ring_stride + x).cast());
                 let w_pair = pack_i16_pair(i32::from(weights[k]), i32::from(weights[k + 1]));
                 let lo = _mm256_unpacklo_epi16(r0, r1);
                 let hi = _mm256_unpackhi_epi16(r0, r1);
@@ -818,7 +830,7 @@ pub(crate) unsafe fn scale_v_u16_to_u8_avx2(
                 k += 2;
             }
             if k < n_taps {
-                let r0 = _mm256_loadu_si256(ring[ring_slots[k]].as_ptr().add(x).cast());
+                let r0 = _mm256_loadu_si256(ring_ptr.add(ring_slots[k] * ring_stride + x).cast());
                 let zero = _mm256_setzero_si256();
                 let w_pair = pack_i16_pair(i32::from(weights[k]), 0);
                 let lo = _mm256_unpacklo_epi16(r0, zero);
@@ -841,7 +853,7 @@ pub(crate) unsafe fn scale_v_u16_to_u8_avx2(
         for (x, out) in dst.iter_mut().enumerate().take(width).skip(simd_w) {
             let mut sum = 0i32;
             for (&slot, &w) in ring_slots.iter().zip(weights.iter()) {
-                sum += i32::from(ring[slot][x]) * i32::from(w);
+                sum += i32::from(ring[slot * ring_stride + x]) * i32::from(w);
             }
             *out = ((sum + round) >> 20).clamp(0, 255) as u8;
         }

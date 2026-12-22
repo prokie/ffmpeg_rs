@@ -1,4 +1,4 @@
-//! Error types for video frame validation and color conversion/scaling.
+//! Error types for frame validation, color conversion/scaling, and bitstream parsing/writing.
 
 use std::fmt;
 
@@ -7,7 +7,7 @@ use crate::frame::PixelFormat;
 /// Result alias using [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Errors returned by frame construction and video scaling operations.
+/// Errors returned by this library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Frame dimensions are zero, exceed library limits, or violate format alignment.
@@ -46,6 +46,31 @@ pub enum Error {
         /// Minimum required buffer length in bytes.
         required: usize,
     },
+    /// A bitstream ended in the middle of a header.
+    Truncated {
+        /// Name of the syntax element that could not be read.
+        element: &'static str,
+    },
+    /// A syntax element has a value that its codec specification does not allow.
+    InvalidSyntax {
+        /// Name of the syntax element, as in the codec specification.
+        element: &'static str,
+        /// The offending value.
+        value: i64,
+    },
+    /// A bitstream uses a codec feature that this library does not implement.
+    Unsupported(&'static str),
+    /// A header refers to a parameter set that has not been received.
+    MissingParameterSet {
+        /// Kind of parameter set, e.g. `"SPS"`.
+        kind: &'static str,
+        /// Identifier of the missing parameter set.
+        id: u8,
+    },
+    /// A picture refers to a picture that is not in the decoded picture buffer, because decoding
+    /// did not start at a keyframe or because packets were lost. Decoding can resume at the next
+    /// keyframe.
+    MissingReference,
 }
 
 impl fmt::Display for Error {
@@ -80,6 +105,15 @@ impl fmt::Display for Error {
                 f,
                 "buffer too small for plane {plane}: length {len} < required {required}"
             ),
+            Self::Truncated { element } => {
+                write!(f, "bitstream ended while reading {element}")
+            }
+            Self::InvalidSyntax { element, value } => {
+                write!(f, "invalid bitstream value for {element}: {value}")
+            }
+            Self::Unsupported(feature) => write!(f, "unsupported bitstream feature: {feature}"),
+            Self::MissingParameterSet { kind, id } => write!(f, "missing {kind} with id {id}"),
+            Self::MissingReference => write!(f, "missing reference picture"),
         }
     }
 }
