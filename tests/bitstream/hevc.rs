@@ -96,6 +96,13 @@ fn encode_all_streams() -> Vec<Stream> {
             private: &[("rc_mode", "CBR"), ("async_depth", "1")],
             ..vaapi
         },
+        EncoderOptions {
+            name: "hevc_nvenc",
+            width: 1366,
+            height: 768,
+            private: &[("preset", "p7")],
+            ..vaapi
+        },
     ];
     encode_streams(&configs, FRAMES)
 }

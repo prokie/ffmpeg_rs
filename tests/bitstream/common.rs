@@ -98,7 +98,7 @@ pub fn encode_frames(
     options: &EncoderOptions<'_>,
     frames: &[CpuFrame],
 ) -> Option<Vec<EncodedPacket>> {
-    let is_hardware = ["_vaapi", "_amf", "_mf"]
+    let is_hardware = ["_vaapi", "_amf", "_mf", "_nvenc"]
         .iter()
         .any(|suffix| options.name.ends_with(suffix));
     let _guard = is_hardware.then(lock_hardware);

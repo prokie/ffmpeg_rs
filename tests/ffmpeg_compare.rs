@@ -176,7 +176,20 @@ fn convert_rust(src: &CpuFrame, w: u32, h: u32, fmt: PixelFormat, filter: ScaleF
 }
 
 /// Converts `src` with `libswscale`.
+/// Converts `src` with `libswscale`, avoiding two inexact same-size conversions of FFmpeg 6.1:
+///
+/// - 4:2:0 -> RGB only copies or averages chroma rows, so this converts to YUV444P first.
+/// - NV12 -> NV12 leaves the chroma plane empty, so this returns the source.
 fn convert_sws(src: &CpuFrame, w: u32, h: u32, fmt: PixelFormat, flags: c_int) -> CpuFrame {
+    if (src.width(), src.height()) == (w, h) {
+        if is_420(src.format()) && fmt.is_rgb() {
+            let full_chroma = convert_sws(src, w, h, PixelFormat::Yuv444p, flags);
+            return convert_sws(&full_chroma, w, h, fmt, flags);
+        }
+        if (src.format(), fmt) == (PixelFormat::Nv12, PixelFormat::Nv12) {
+            return src.clone();
+        }
+    }
     let mut dst = CpuFrame::with_stride_alignment(w, h, fmt, 64).unwrap();
     SwsOracle::scale_frame(&src.as_ref(), &mut dst.as_mut(), flags).unwrap();
     dst
@@ -225,11 +238,9 @@ fn assert_matches_sws(
     min_psnr: f64,
 ) {
     let mut rust_dst = CpuFrame::with_stride_alignment(dst_w, dst_h, dst_fmt, dst_align).unwrap();
-    let mut sws_dst = CpuFrame::with_stride_alignment(dst_w, dst_h, dst_fmt, dst_align).unwrap();
-
     let mut scaler = CpuScaler::default();
     scaler.scale(&src.as_ref(), &mut rust_dst.as_mut()).unwrap();
-    SwsOracle::scale_frame(&src.as_ref(), &mut sws_dst.as_mut(), SWS_REFERENCE_FLAGS).unwrap();
+    let sws_dst = convert_sws(src, dst_w, dst_h, dst_fmt, SWS_REFERENCE_FLAGS);
 
     assert_frames_match(
         label,

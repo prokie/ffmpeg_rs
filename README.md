@@ -1,6 +1,6 @@
 # ffmpeg_rs
 
-Focused pure-Rust replacement for the FFmpeg parts `entmoot-video` needs: limited-range BT.709 color conversion/scaling and hardware H.264/HEVC/AV1 codecs (VA-API on Linux, Direct3D 11 and Media Foundation on Windows). See [PLAN.md](PLAN.md) for the roadmap.
+Focused pure-Rust replacement for the FFmpeg parts `entmoot-video` needs: limited-range BT.709 color conversion/scaling and hardware H.264/HEVC/AV1 codecs (VA-API and Vulkan Video on Linux, Direct3D 11 and Media Foundation on Windows). See [PLAN.md](PLAN.md) for the roadmap.
 
 ## Hardware Encoding & Decoding
 
@@ -37,10 +37,12 @@ fn main() -> ffmpeg_rs::Result<()> {
 }
 ```
 
-Pictures are shared with other APIs without copying them to the CPU:
+On Linux, `ffmpeg_rs::vulkan` supports H.264 and HEVC on NVIDIA GPUs, whose driver has no VA-API encoder. Its `Device`, `Encoder`, and `Decoder` work like those of `vaapi`, but can't share pictures with other APIs yet. NVIDIA's driver allows up to 8 encoders at the same time.
 
-- Linux: `Encoder::encode_dma_buf` and `SurfaceFrame::export_dma_buf`.
-- Windows: `Encoder::encode_texture` and `TextureFrame::copy_to` with a `SharedTexture`, which wraps an `ID3D11Texture2D` or an NT handle from another device, API, or process. `Device::from_raw` uses an existing `ID3D11Device`.
+The other backends share pictures with other APIs without copying them to the CPU:
+
+- VA-API: `Encoder::encode_dma_buf` and `SurfaceFrame::export_dma_buf`.
+- Direct3D 11: `Encoder::encode_texture` and `TextureFrame::copy_to` with a `SharedTexture`, which wraps an `ID3D11Texture2D` or an NT handle from another device, API, or process. `Device::from_raw` uses an existing `ID3D11Device`.
 
 ## Software Fallbacks
 
@@ -72,6 +74,7 @@ cargo test
 
 # Encode and decode 10,000 frames per codec and check the memory usage
 cargo test --test vaapi_memory -- --ignored # Linux
+cargo test --test vulkan_memory -- --ignored # Linux with an NVIDIA GPU
 cargo test --test d3d11_memory -- --ignored # Windows
 ```
 

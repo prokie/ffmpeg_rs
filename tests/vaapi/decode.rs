@@ -141,6 +141,22 @@ fn h264_matches_ffmpeg() {
                 height: 768,
                 ..DEFAULTS
             },
+            EncoderOptions {
+                name: "h264_nvenc",
+                format: PixelFormat::Nv12,
+                width: 1366,
+                height: 768,
+                ..DEFAULTS
+            },
+            EncoderOptions {
+                name: "h264_nvenc",
+                format: PixelFormat::Nv12,
+                width: 1920,
+                height: 1080,
+                max_b_frames: b_frames(2),
+                private: &[("preset", "p7"), ("b_ref_mode", "middle")],
+                ..DEFAULTS
+            },
         ],
     );
 }
@@ -248,6 +264,21 @@ fn hevc_matches_ffmpeg() {
                 format: PixelFormat::Nv12,
                 width: 1366,
                 height: 768,
+                ..DEFAULTS
+            },
+            EncoderOptions {
+                name: "hevc_nvenc",
+                format: PixelFormat::Nv12,
+                width: 1366,
+                height: 768,
+                ..DEFAULTS
+            },
+            EncoderOptions {
+                name: "hevc_nvenc",
+                format: PixelFormat::Nv12,
+                width: 1920,
+                height: 1080,
+                private: &[("preset", "p7"), ("tune", "ull")],
                 ..DEFAULTS
             },
         ],

@@ -30,6 +30,14 @@ const HAS_H264_B_FRAMES: bool = true;
 /// A size that is too small for all encoders.
 const TOO_SMALL: (u32, u32) = (16, 16);
 
+/// Maximum number of bytes for a picture that doesn't change, long after the first one.
+const MAX_STATIC_SIZE: usize = 1000;
+
+/// Limits the number of encoders that exist at the same time. This is not necessary here.
+fn limit_encoders() -> Option<std::sync::MutexGuard<'static, ()>> {
+    None
+}
+
 /// Like [`common::lock_hardware`], but allows other tests to use the hardware for decoding.
 fn lock_hardware_for_decoding() -> File {
     let file = common::lock_file();

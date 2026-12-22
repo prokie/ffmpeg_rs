@@ -11,6 +11,8 @@ mod common;
 pub mod d3d11;
 pub mod error;
 pub mod frame;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod scaler;
 #[cfg(all(
     any(feature = "software-av1", feature = "software-h264"),
@@ -19,6 +21,8 @@ pub mod scaler;
 pub mod software;
 #[cfg(target_os = "linux")]
 pub mod vaapi;
+#[cfg(target_os = "linux")]
+pub mod vulkan;
 
 #[cfg(all(
     feature = "ffmpeg-oracle",

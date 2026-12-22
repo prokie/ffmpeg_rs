@@ -289,6 +289,11 @@ impl OracleDecoder {
             let context = new_context(decoder)?;
             (*context.ptr()).thread_count = 1;
             (*context.ptr()).debug = raw::FF_DEBUG_MMCO as c_int;
+            if codec == Codec::H264 {
+                // Otherwise, FFmpeg guesses the delay of streams that don't contain it, such as
+                // those of NVENC, and drops pictures if the guess was too low.
+                (*context.ptr()).strict_std_compliance = raw::FF_COMPLIANCE_STRICT as c_int;
+            }
             check(
                 "avcodec_open2",
                 raw::avcodec_open2(context.ptr(), decoder, ptr::null_mut()),

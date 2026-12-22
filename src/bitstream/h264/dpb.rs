@@ -188,6 +188,14 @@ impl<T: Clone> Dpb<T> {
         self.frames.iter().filter_map(Self::as_reference)
     }
 
+    /// Returns whether a reference was inferred from a gap in `frame_num`. Such references are
+    /// missing in [`references`](Self::references), but take up space in reference picture lists.
+    #[must_use]
+    pub fn has_inferred_references(&self) -> bool {
+        let mut frames = self.frames.iter();
+        frames.any(|frame| frame.picture.is_none() && frame.reference.is_some())
+    }
+
     /// Returns reference picture lists 0 and 1 of a slice of the current picture.
     ///
     /// Entries are `None` if the list is longer than the number of available references. Valid

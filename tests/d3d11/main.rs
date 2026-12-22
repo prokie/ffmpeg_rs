@@ -41,6 +41,14 @@ const HAS_H264_B_FRAMES: bool = true;
 /// A size that is too small for all encoders.
 const TOO_SMALL: (u32, u32) = (16, 16);
 
+/// Maximum number of bytes for a picture that doesn't change, long after the first one.
+const MAX_STATIC_SIZE: usize = 1000;
+
+/// Limits the number of encoders that exist at the same time. This is not necessary here.
+fn limit_encoders() -> Option<std::sync::MutexGuard<'static, ()>> {
+    None
+}
+
 /// Encodes frames with FFmpeg on the same hardware, with the same rate control as in our encoder.
 fn encode_with_ffmpeg(config: &backend::EncoderConfig, frames: &[CpuFrame]) -> Vec<EncodedPacket> {
     let bitrate = config.bitrate.to_string();

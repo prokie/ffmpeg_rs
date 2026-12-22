@@ -7,10 +7,10 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::ptr;
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
+use crate::linux::{SharedLibrary, bit_fields, zeroed_default};
 
 pub type VADisplay = *mut c_void;
 pub type VAStatus = c_int;
@@ -106,66 +106,6 @@ pub const VA_CHROMA_SITING_VERTICAL_CENTER: u8 = 2;
 pub const VA_CHROMA_SITING_HORIZONTAL_CENTER: u8 = 8;
 pub const VA_SOURCE_RANGE_REDUCED: u8 = 1;
 pub const VA_SOURCE_RANGE_FULL: u8 = 2;
-
-/// Implements `Default` as all zeros, which is how libva expects unused and reserved fields.
-macro_rules! zeroed_default {
-    ($($name:ident),* $(,)?) => {$(
-        impl Default for $name {
-            fn default() -> Self {
-                // SAFETY: the type consists of integers and nullable pointers, for which all
-                // zeros are valid.
-                unsafe { std::mem::zeroed() }
-            }
-        }
-    )*};
-}
-
-/// Defines a set of C bit fields, which are packed into an integer from the lowest bit up.
-///
-/// Most of them are only written or only read, and not all fields are of interest.
-macro_rules! bit_fields {
-    ($(#[$doc:meta])* $name:ident: $int:ty { $($field:ident: $width:literal),* $(,)? }) => {
-        $(#[$doc])*
-        #[allow(dead_code)]
-        #[derive(Debug, Clone, Copy, Default)]
-        pub struct $name {
-            $(pub $field: u32),*
-        }
-
-        impl $name {
-            /// Returns the value of the C union that contains these bit fields.
-            #[allow(dead_code)]
-            pub fn pack(self) -> $int {
-                let mut value: $int = 0;
-                let mut shift = 0;
-                $(
-                    debug_assert!(
-                        self.$field < 1 << $width,
-                        concat!(stringify!($field), " does not fit")
-                    );
-                    value |= (self.$field as $int) << shift;
-                    shift += $width;
-                )*
-                let _ = shift;
-                value
-            }
-
-            /// Extracts the bit fields from the value of the C union.
-            #[allow(dead_code)]
-            pub fn unpack(value: $int) -> Self {
-                let mut rest = u32::from(value);
-                Self {
-                    $($field: {
-                        let field = rest & ((1 << $width) - 1);
-                        rest >>= $width;
-                        let _ = rest;
-                        field
-                    }),*
-                }
-            }
-        }
-    };
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1530,14 +1470,6 @@ parameters! {
 /// Function that libva calls with its log messages.
 pub type VAMessageCallback = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 
-unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-
-/// Resolve all symbols when loading a library (`RTLD_NOW`).
-const RTLD_NOW: c_int = 2;
-
 /// Defines a table of library functions and how to load it.
 macro_rules! functions {
     ($($name:ident: ($($arg:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
@@ -1551,16 +1483,12 @@ macro_rules! functions {
             ///
             /// # Safety
             ///
-            /// `handles` must be handles of libva and libva-drm.
-            unsafe fn find_functions(handles: [*mut c_void; 2]) -> Option<Self> {
+            /// `handles` must be libva and libva-drm.
+            unsafe fn find_functions(handles: [SharedLibrary; 2]) -> Option<Self> {
                 Some(Self {$(
                     $name: {
                         let name = concat!(stringify!($name), "\0");
-                        let symbol = handles.iter().find_map(|&handle| {
-                            // SAFETY: the handle is valid, and the name ends with a zero byte.
-                            let symbol = unsafe { dlsym(handle, name.as_ptr().cast()) };
-                            (!symbol.is_null()).then_some(symbol)
-                        })?;
+                        let symbol = handles.iter().find_map(|handle| handle.symbol(name))?;
                         // SAFETY: this is the address of the function with this name, which has
                         // the declared signature in all versions of libva 2.
                         unsafe {
@@ -1615,15 +1543,11 @@ impl Library {
         static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
         LIBRARY
             .get_or_init(|| {
-                let open = |name: &CStr| {
-                    // SAFETY: loading libva has no requirements, and the name is a C string.
-                    unsafe { dlopen(name.as_ptr(), RTLD_NOW) }
-                };
-                let handles = [open(c"libva.so.2"), open(c"libva-drm.so.2")];
-                if handles.contains(&ptr::null_mut()) {
-                    return None;
-                }
-                // SAFETY: both handles are valid.
+                let handles = [
+                    SharedLibrary::open(c"libva.so.2")?,
+                    SharedLibrary::open(c"libva-drm.so.2")?,
+                ];
+                // SAFETY: these are the libraries that contain the functions.
                 unsafe { Self::find_functions(handles) }
             })
             .as_ref()

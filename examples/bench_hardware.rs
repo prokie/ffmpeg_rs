@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ffmpeg_rs::{CpuFrame, PixelFormat, Result, VideoEncoder};
 
 #[cfg(target_os = "linux")]
-mod backend {
+mod vaapi {
     pub use ffmpeg_rs::vaapi::{DecoderConfig, Display as Device, Encoder, EncoderConfig};
     use ffmpeg_rs::{Result, vaapi::Decoder, vaapi::SurfaceFrame};
 
@@ -29,8 +29,29 @@ mod backend {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod vulkan {
+    pub use ffmpeg_rs::vulkan::{DecoderConfig, Device, Encoder, EncoderConfig};
+    use ffmpeg_rs::{Result, vulkan::Decoder, vulkan::ImageFrame};
+
+    /// Returns a function that decodes a packet and waits for the picture.
+    pub fn decoder(
+        device: &Device,
+        config: DecoderConfig,
+        _size: (u32, u32),
+    ) -> Result<impl FnMut(&[u8]) -> Result<ImageFrame>> {
+        let mut decoder = Decoder::new(device, config)?;
+        Ok(move |packet: &[u8]| {
+            let frame = decoder.decode_to_images(packet, 0)?.remove(0).frame;
+            // Only copying waits until the picture is decoded, so this copy is measured too.
+            frame.to_cpu()?;
+            Ok(frame)
+        })
+    }
+}
+
 #[cfg(target_os = "windows")]
-mod backend {
+mod d3d11 {
     use ffmpeg_rs::Result;
     use ffmpeg_rs::d3d11::{Decoder, SharedTexture, TextureFrame};
     pub use ffmpeg_rs::d3d11::{DecoderConfig, Device, Encoder, EncoderConfig};
@@ -88,59 +109,76 @@ fn picture(width: u32, height: u32, offset: usize) -> CpuFrame {
     frame
 }
 
+/// Measures all encoders of a device. The backends have the same interface, but no common traits for
+/// GPU pictures.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn main() -> Result<()> {
-    use backend::{DecoderConfig, Device, Encoder, EncoderConfig};
+macro_rules! benchmark {
+    ($backend:ident, $device:expr) => {{
+        use $backend::{DecoderConfig, Encoder, EncoderConfig};
 
-    let device = Device::open()?;
-    println!("{}", device.driver());
-    println!("Median and 99th percentile in ms for BGRA frames.\n");
-    println!(
-        "{:<17} {:^13} {:^13} {:^13} {:^13} {:^13}",
-        "", "convert", "upload", "encode", "decode", "copy to CPU"
-    );
-    for capability in device.encoders() {
-        for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
-            let codec = capability.codec;
-            let config = EncoderConfig {
-                codec,
-                width,
-                height,
-                frame_rate: 60,
-                bitrate: width * height * 4,
-                keyframe_interval: None,
-            };
-            let mut encoder = Encoder::new(&device, config)?;
-            let config = DecoderConfig {
-                codec,
-                low_delay: true,
-            };
-            let mut decode = backend::decoder(&device, config, (width, height))?;
-            let frames: Vec<_> = (0..8).map(|i| picture(width, height, i * 3)).collect();
-            let mut times: [Vec<Duration>; 5] = Default::default();
-            for i in 0..WARMUP + FRAMES {
-                let packet = encoder.encode(&frames[i % 8].as_ref(), i as u64)?;
-                let start = Instant::now();
-                let frame = decode(&packet.data)?;
-                let decoded = Instant::now();
-                frame.to_cpu()?;
-                let copied = Instant::now();
-                if i >= WARMUP {
-                    let stages = encoder.last_stage_times();
-                    for (times, time) in times.iter_mut().zip([
-                        stages.convert,
-                        stages.upload,
-                        stages.encode,
-                        decoded - start,
-                        copied - decoded,
-                    ]) {
-                        times.push(time);
+        let device = $device;
+        println!("{}", device.driver());
+        println!("Median and 99th percentile in ms for BGRA frames.\n");
+        println!(
+            "{:<17} {:^13} {:^13} {:^13} {:^13} {:^13}",
+            "", "convert", "upload", "encode", "decode", "copy to CPU"
+        );
+        for capability in device.encoders() {
+            for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                let codec = capability.codec;
+                let config = EncoderConfig {
+                    codec,
+                    width,
+                    height,
+                    frame_rate: 60,
+                    bitrate: width * height * 4,
+                    keyframe_interval: None,
+                };
+                let mut encoder = Encoder::new(device, config)?;
+                let config = DecoderConfig {
+                    codec,
+                    low_delay: true,
+                };
+                let mut decode = $backend::decoder(device, config, (width, height))?;
+                let frames: Vec<_> = (0..8).map(|i| picture(width, height, i * 3)).collect();
+                let mut times: [Vec<Duration>; 5] = Default::default();
+                for i in 0..WARMUP + FRAMES {
+                    let packet = encoder.encode(&frames[i % 8].as_ref(), i as u64)?;
+                    let start = Instant::now();
+                    let frame = decode(&packet.data)?;
+                    let decoded = Instant::now();
+                    frame.to_cpu()?;
+                    let copied = Instant::now();
+                    if i >= WARMUP {
+                        let stages = encoder.last_stage_times();
+                        for (times, time) in times.iter_mut().zip([
+                            stages.convert,
+                            stages.upload,
+                            stages.encode,
+                            decoded - start,
+                            copied - decoded,
+                        ]) {
+                            times.push(time);
+                        }
                     }
                 }
+                let columns = times.map(summary).join(" ");
+                println!("{:<4} {width}x{height:<7} {columns}", format!("{codec:?}"));
             }
-            let columns = times.map(summary).join(" ");
-            println!("{:<4} {width}x{height:<7} {columns}", format!("{codec:?}"));
         }
+        Ok(())
+    }};
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<()> {
+    match vaapi::Device::open() {
+        Ok(device) if !device.encoders().is_empty() => benchmark!(vaapi, &device),
+        _ => benchmark!(vulkan, &vulkan::Device::open()?),
     }
-    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn main() -> Result<()> {
+    benchmark!(d3d11, &d3d11::Device::open()?)
 }

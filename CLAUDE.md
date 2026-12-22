@@ -8,16 +8,19 @@ Be concise.
 - `src/codec.rs` — packet and frame types shared by all codecs.
 - `src/bitstream/{h264,hevc,av1}/` — header parsers/writers and DPBs. `syntax.rs` defines the `Syntax` trait: each header has one function that both parses and writes it.
 - `src/vaapi/` — hardware encoding/decoding on Linux: `ffi.rs` (hand-written libva bindings), `display.rs`, `surface.rs`, `dma_buf.rs`, `converter.rs` (GPU color conversion), and one file per codec in `encoder/` and `decoder/`.
+- `src/vulkan/` — hardware encoding/decoding of H.264 and HEVC with Vulkan Video, for NVIDIA GPUs on Linux: `ffi.rs` (hand-written Vulkan bindings), `device.rs`, `profile.rs` (capabilities), `memory.rs`, `commands.rs`, `session.rs`, `image.rs` (decoded pictures), `h264.rs` & `hevc.rs` (parameter sets), and one file per codec in `encoder/` and `decoder/`.
+- `src/linux.rs` — loading libraries and macros for the bindings of `vaapi` and `vulkan`.
 - `src/d3d11/` — hardware encoding/decoding on Windows: `ffi.rs` (hand-written Direct3D 11, DXVA, and Media Foundation bindings), `device.rs`, `texture.rs`, `shared.rs` (texture sharing), `converter.rs` (GPU color conversion), `decoder/` (D3D11VA, one file per codec), and `encoder/` (Media Foundation transforms).
 - `src/software/` — optional CPU fallbacks: H.264 with OpenH264 (feature `software-h264`) and AV1 decoding with `rav1d` (feature `software-av1`). Our parsers and DPBs check streams before the libraries see them.
-- `src/common.rs` — settings, capabilities, and stream checks shared by `vaapi`, `d3d11`, and `software`.
+- `src/common.rs` — settings, capabilities, and stream checks shared by `vaapi`, `vulkan`, `d3d11`, and `software`.
 - `src/ffmpeg_oracle.rs` — test-only raw bindings and version/logging helpers for FFmpeg on Linux and Windows (feature `ffmpeg-oracle`). `ffmpeg_oracle/codec.rs` wraps encoders/decoders, `ffmpeg_oracle/dma_buf.rs` and `ffmpeg_oracle/d3d11.rs` share GPU pictures, and `ffmpeg_oracle/trace.rs` records `trace_headers` output.
 - `tests/ffmpeg_compare.rs` — differential comparison tests and pixel/PSNR helpers.
 - `tests/bitstream/` — header, DPB, and corruption tests per codec. Encode with hardware only through `common::encode`, which keeps hardware encoders from running at the same time.
 - `tests/vaapi/` — hardware encoder, decoder, and DMA-BUF tests. They are skipped without a suitable GPU. Broken streams can hang the video engine, so send only a few to the hardware.
+- `tests/vulkan/` — the decoder and encoder tests of `tests/vaapi/` with the Vulkan types. NVIDIA's driver only allows 8 encoders at the same time in all processes, so tests that create encoders call `limit_encoders`.
 - `tests/d3d11/` — the decoder and encoder tests of `tests/vaapi/` with the Direct3D 11 types, and texture sharing tests. Decoders for different codecs must not exist at the same time, because AMD's driver mixes them up. `src/d3d11/decoder/pool.rs` never releases AV1 decoders on AMD for a similar reason.
 - `tests/software/` — the decoder and encoder tests of `tests/vaapi/` with the software fallbacks, and tests for their limits.
-- `tests/vaapi_memory.rs` & `tests/d3d11_memory.rs` — 10,000-frame leak checks, which only run on request.
+- `tests/vaapi_memory.rs`, `tests/vulkan_memory.rs` & `tests/d3d11_memory.rs` — 10,000-frame leak checks, which only run on request.
 - `build.rs` & `wrapper.h` — generates allowlisted `bindgen` bindings only when `ffmpeg-oracle` is enabled. FFmpeg is found with `pkg-config`, or in `FFMPEG_DIR`, which Windows requires together with `LIBCLANG_PATH`. The software fallbacks, which tests enable too, need NASM in `PATH` and a C++ compiler.
 
 ## Architecture rules
@@ -36,7 +39,7 @@ Every new converter, bitstream parser, encoder, or decoder must include tests co
 ## Verification & Quality Checks
 - **Build:** `cargo build` (must succeed with zero warnings and zero FFmpeg linkage)
 - **Tests:** `cargo test` (automatically runs FFmpeg oracle comparison tests)
-- **Leaks (after changes to `src/vaapi` or `src/d3d11`):** `cargo test --test vaapi_memory -- --ignored` or `cargo test --test d3d11_memory -- --ignored` (takes a few minutes)
+- **Leaks (after changes to `src/vaapi`, `src/vulkan`, or `src/d3d11`):** `cargo test --test vaapi_memory -- --ignored`, or the same with `vulkan_memory` or `d3d11_memory` (takes a few minutes)
 - **Clippy:** `cargo clippy --all-targets -- -D warnings`
 - **Format:** `cargo fmt --all` / `cargo fmt --check`
 - **Docs:** `cargo doc --no-deps` (no warnings; keep rustdoc on public items and non-obvious code)

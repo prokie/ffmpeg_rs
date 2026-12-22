@@ -128,6 +128,7 @@ fn main() {
         .allowlist_var("AV_CODEC_FLAG_LOW_DELAY")
         .allowlist_var("AV_HWFRAME_MAP_READ")
         .allowlist_var("AV_NOPTS_VALUE")
+        .allowlist_var("FF_COMPLIANCE_STRICT")
         .allowlist_var("FF_DEBUG_MMCO")
         .allowlist_var("FFMPEG_RS_SWS_FAST_BILINEAR")
         .allowlist_var("FFMPEG_RS_SWS_BILINEAR")

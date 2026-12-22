@@ -221,6 +221,9 @@ impl SwsOracle {
     }
 
     /// Convenience helper creating a temporary `SwsOracle` and scaling one frame.
+    ///
+    /// FFmpeg reads and writes aligned copies of the frames, because `libswscale` picks other
+    /// routines for unaligned ones: those of FFmpeg 6.1 crash or round differently.
     pub fn scale_frame(
         src: &CpuFrameRef<'_>,
         dst: &mut CpuFrameMut<'_>,
@@ -235,7 +238,105 @@ impl SwsOracle {
             dst.format(),
             flags,
         )?;
-        oracle.scale(src, dst)
+        let mut aligned_src = AlignedFrame::new(src.width(), src.height(), src.format())?;
+        aligned_src.copy_from(src);
+        let mut aligned_dst = AlignedFrame::new(dst.width(), dst.height(), dst.format())?;
+        oracle.scale(&aligned_src.as_ref()?, &mut aligned_dst.as_mut()?)?;
+        aligned_dst.copy_to(dst);
+        Ok(())
+    }
+}
+
+/// A frame whose rows start at multiples of 64 bytes and have at least 64 bytes of padding.
+struct AlignedFrame {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    data: Vec<u8>,
+    /// Bytes in `data` before the first aligned one.
+    offset: usize,
+    row_bytes: Vec<usize>,
+    strides: Vec<usize>,
+    lengths: Vec<usize>,
+}
+
+impl AlignedFrame {
+    const ALIGNMENT: usize = 64;
+
+    fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self, String> {
+        let (layouts, count) = format
+            .plane_layouts(width, height)
+            .map_err(|e| e.to_string())?;
+        let layouts = &layouts[..count];
+        let row_bytes: Vec<_> = layouts.iter().map(|l| l.width_bytes).collect();
+        let strides: Vec<_> = row_bytes
+            .iter()
+            .map(|bytes| (bytes + Self::ALIGNMENT).next_multiple_of(Self::ALIGNMENT))
+            .collect();
+        let lengths: Vec<_> = layouts
+            .iter()
+            .zip(&strides)
+            .map(|(l, stride)| l.height * stride)
+            .collect();
+        let data = vec![0; lengths.iter().sum::<usize>() + Self::ALIGNMENT];
+        let offset = data.as_ptr().align_offset(Self::ALIGNMENT);
+        Ok(Self {
+            width,
+            height,
+            format,
+            data,
+            offset,
+            row_bytes,
+            strides,
+            lengths,
+        })
+    }
+
+    fn as_ref(&self) -> Result<CpuFrameRef<'_>, String> {
+        let mut rest = &self.data[self.offset..];
+        let mut planes = Vec::new();
+        for &length in &self.lengths {
+            let (plane, after) = rest.split_at(length);
+            planes.push(plane);
+            rest = after;
+        }
+        CpuFrameRef::new(self.width, self.height, self.format, &planes, &self.strides)
+            .map_err(|e| e.to_string())
+    }
+
+    fn as_mut(&mut self) -> Result<CpuFrameMut<'_>, String> {
+        let mut rest = &mut self.data[self.offset..];
+        let mut planes = Vec::new();
+        for &length in &self.lengths {
+            let (plane, after) = rest.split_at_mut(length);
+            planes.push(plane);
+            rest = after;
+        }
+        CpuFrameMut::new(self.width, self.height, self.format, planes, &self.strides)
+            .map_err(|e| e.to_string())
+    }
+
+    fn copy_from(&mut self, frame: &CpuFrameRef<'_>) {
+        let mut start = self.offset;
+        for (i, &bytes) in self.row_bytes.iter().enumerate() {
+            let rows = self.data[start..][..self.lengths[i]].chunks_mut(self.strides[i]);
+            for (to, from) in rows.zip(frame.plane(i).chunks(frame.stride(i))) {
+                to[..bytes].copy_from_slice(&from[..bytes]);
+            }
+            start += self.lengths[i];
+        }
+    }
+
+    fn copy_to(&self, frame: &mut CpuFrameMut<'_>) {
+        let mut start = self.offset;
+        for (i, &bytes) in self.row_bytes.iter().enumerate() {
+            let stride = frame.stride(i);
+            let rows = self.data[start..][..self.lengths[i]].chunks(self.strides[i]);
+            for (from, to) in rows.zip(frame.planes_mut_split()[i].chunks_mut(stride)) {
+                to[..bytes].copy_from_slice(&from[..bytes]);
+            }
+            start += self.lengths[i];
+        }
     }
 }
 

@@ -9,8 +9,8 @@ use ffmpeg_rs::{
 use crate::backend::{Decoder, DecoderConfig, Display, Encoder, EncoderConfig};
 use crate::common::{DEFAULTS, Random, clip, lock_hardware, time_and_size};
 use crate::{
-    MAX_BITRATE_RATIO, MAX_SIZE_RATIO, TOO_SMALL, encode_with_ffmpeg, lock_hardware_for_decoding,
-    nv12_planes, open,
+    MAX_BITRATE_RATIO, MAX_SIZE_RATIO, MAX_STATIC_SIZE, TOO_SMALL, encode_with_ffmpeg,
+    limit_encoders, lock_hardware_for_decoding, nv12_planes, open,
 };
 
 const CODECS: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
@@ -31,6 +31,7 @@ pub fn for_each_codec(test: impl Fn(&Display, EncoderConfig) + Sync) {
         for codec in CODECS {
             let test = &test;
             scope.spawn(move || {
+                let _guard = limit_encoders();
                 if let Some(display) = open(codec, Display::encoders) {
                     test(&display, EncoderConfig { codec, ..CONFIG });
                 }
@@ -265,6 +266,8 @@ fn assert_similar_to_ffmpeg(display: &Display, config: EncoderConfig, frames: &[
     } = config;
     let mut encoder = Encoder::new(display, config).unwrap();
     let packets = encode_all(&mut encoder, frames, 0);
+    // The number of encoders can be limited.
+    drop(encoder);
     for (i, packet) in packets.iter().enumerate() {
         assert_eq!(packet.is_keyframe, i % 12 == 0);
     }
@@ -284,8 +287,10 @@ fn assert_similar_to_ffmpeg(display: &Display, config: EncoderConfig, frames: &[
         "{codec:?} {width}x{height}: PSNR {ours:.2?}, FFmpeg {theirs:.2?}, sizes {sizes:?}"
     );
     eprintln!("{info}");
+    // With text, x264 can spend bits on chroma while luma is several decibels worse than ours.
+    let max_chroma_loss = if ours[0] > theirs[0] + 3.0 { 3.0 } else { 1.0 };
     assert!(
-        ours[0] > theirs[0] - 1.0 && ours[1] > theirs[1] - 1.0,
+        ours[0] > theirs[0] - 1.0 && ours[1] > theirs[1] - max_chroma_loss,
         "{info}"
     );
     assert!(
@@ -314,17 +319,28 @@ fn large_pictures_are_supported() {
     let (width, height) = (7680, 4320);
     let frames = camera_clip(width, height, 3);
     for_each_codec(|display, config| {
-        let config = EncoderConfig {
+        let mut config = EncoderConfig {
             width,
             height,
             bitrate: 200_000_000,
             ..config
         };
-        if config.codec == Codec::H264 {
+        let capabilities = display.encoders();
+        let capability = capabilities.iter().find(|c| c.codec == config.codec);
+        let is_supported = capability.is_some_and(|c| c.max_width >= width);
+        if config.codec == Codec::H264 || !is_supported {
             let result = Encoder::new(display, config);
             assert!(matches!(result, Err(Error::InvalidDimensions { .. })));
-            return;
+            if config.codec == Codec::H264 {
+                return;
+            }
+            // Older GPUs only support 4K.
+            (config.width, config.height) = (4096, 2160);
         }
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|frame| cropped(frame, config.width, config.height))
+            .collect();
         let mut encoder = Encoder::new(display, config).unwrap();
         let packets = encode_all(&mut encoder, &frames, 0);
         let psnr = psnr(&frames, &decode_all(display, config.codec, &packets));
@@ -454,7 +470,7 @@ fn static_pictures_are_small_and_not_delayed() {
         assert!(quality[0] > 40.0, "{quality:.2?}");
         // Nothing is padded to reach the bitrate.
         let last = size_of(&packets[50..]) / 10;
-        assert!(last < 1000, "{last} bytes per frame");
+        assert!(last < MAX_STATIC_SIZE, "{last} bytes per frame");
     });
 }
 

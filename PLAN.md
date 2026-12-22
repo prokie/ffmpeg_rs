@@ -50,6 +50,7 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
 - Implement limited-range BT.709 conversion and scaling between `BGRA`/`RGBA`/`YUYV`/`YUV420P`/`YUV444P` and `NV12` (SIMD CPU and/or `wgpu` compute shader).
 - Diff pixel-by-pixel against `libswscale` across even, odd-height, and downscaled sizes, and benchmark 1080p/1440p/4K ms/frame.
 - **CPU downscaling** was vectorized in Phase 5: `BGRA→NV12` takes 2.9 ms for 1440p→1080p and 5.3 ms for 4K→1080p on a Ryzen 5 8600G, `libswscale` 5.8 ms and 8.5 ms.
+- **FFmpeg 6.1 bugs:** `libswscale` crashes with some unaligned frames, leaves the chroma plane empty when it copies NV12, and doesn't blend chroma rows for 4:2:0→RGB without scaling. The oracle and `convert_sws` in the tests avoid all three.
 - **Optional follow-up (if CPU `NV12→RGB` is on the hot path):**
   - Vectorize NV12 UV deinterleave and 2×2 chroma upsampling for `NV12→BGRA/RGBA` (currently ~5.1 ms at 1080p).
 
@@ -67,8 +68,8 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - After `Error::MissingReference`, request a keyframe. H.264 and HEVC detect lost packets. AV1 mostly can't, unless the stream has frame ids, so the transport has to report losses.
   - `PackedFrameHeader::positions` tells AV1 hardware encoders which header fields to patch.
 
-### Phase 3 — Linux Hardware Backend (Done for AMD)
-- Build VA-API directly, without crates such as `cros-codecs` or `vk-video`.
+### Phase 3 — Linux Hardware Backends (Done for AMD, NVIDIA without zero-copy)
+- Build VA-API directly, without crates such as `cros-codecs` or `vk-video`. NVIDIA's driver has no VA-API encoder, so NVIDIA GPUs use Vulkan Video (`src/vulkan`).
 - Bring-up order: H.264 decode → H.264 encode → HEVC → AV1, plus DMA-BUF zero-copy import/export and runtime capability probing.
 - **Decisions:**
   - `vaapi::ffi` is written by hand and loads libva with `dlopen`, so builds need no headers, and programs start on systems without libva.
@@ -77,8 +78,31 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - AV1 has no cropping, and AMD only codes multiples of 64x16 pixels. The real size is sent as render size, which our decoder applies. FFmpeg ignores it and shows the padding, and other players may do the same.
 - **Open:**
   - Only tested on an AMD Radeon 780M with Mesa 26.2. Code for other drivers (B-slices on Intel hardware without P-slices, AV1 header offsets, HEVC defaults for old drivers) never ran.
-  - NVIDIA's driver has no VA-API encoder, so NVIDIA GPUs on Linux need a Vulkan Video backend.
 - **FFmpeg bug:** its software HEVC decoder deblocks chroma differently from the specification with 16x16 CTUs, so the test with that size turns deblocking off.
+
+#### Vulkan Video for NVIDIA
+- `vulkan` encodes and decodes H.264 and HEVC with the interface of `vaapi`, and `tests/vulkan` runs its tests. All decoded pictures are identical to those of FFmpeg. With the same bitrate, luma is at most 0.5 dB worse than with NVENC's preset `p4`.
+- **Decisions:**
+  - `vulkan::ffi` is written by hand and loads the Vulkan loader with `dlopen`. Vulkan 1.3 is required.
+  - All encoders and decoders of a process share one device that is never closed, because `vkDestroyDevice` can hang if another thread that used Vulkan exits at the same time.
+  - Encoders use quality level 4, which costs up to twice the time of level 0. It improves scrolling text by up to 3.8 dB, but not camera pictures.
+  - H.264 streams with gaps in `frame_num` return `Error::Unsupported`, because the GPU creates the reference lists itself.
+- **Speed** in ms (GTX 1070, Ryzen 7 2700X, BGRA text). Encoding includes the upload, decoding a copy to the CPU:
+
+  | | Convert | Encode H.264 | Encode HEVC | Decode H.264 | Decode HEVC |
+  |---|---|---|---|---|---|
+  | 1080p | 1.2 | 3.6 | 3.3 | 2.1 | 2.1 |
+  | 1440p | 2.1 | 6.2 | 5.5 | 3.9 | 4.0 |
+  | 4K | 4.5 | 13.9 | 12.4 | 8.8 | 8.9 |
+- **Behavior of NVIDIA's driver:**
+  - Rate control needs `VkVideoEncodeH264RateControlLayerInfoKHR` or its HEVC equivalent, although they are optional. `vkEndCommandBuffer` fails without them.
+  - Tuning for ultra low latency is not supported on Pascal, so low latency is used.
+  - Only 8 encoders can exist at the same time in all processes. More fail with `VK_ERROR_TOO_MANY_OBJECTS`.
+  - The HEVC encoder ignores the minimum QP and spends up to 1.7 kB on each static picture, also when FFmpeg uses it.
+- **Open:**
+  - Only tested on a GeForce GTX 1070 with driver 580.196.11, and never with Vulkan's validation layers. Newer NVIDIA GPUs and other vendors never ran it.
+  - There is no DMA-BUF import or export, so pictures always pass through the CPU, which also converts them.
+  - AV1 is missing. It needs a newer GPU to test: RTX 30 for decoding, RTX 40 for encoding.
 
 ### Phase 4 — Windows Hardware Backend (Done for AMD)
 - Port `ffmpeg_oracle` to Windows, including `trace_headers`.
@@ -124,5 +148,6 @@ Replace the FFmpeg pieces `entmoot-video` actually needs with a focused Rust lib
   - Keyframes have a QP of at most 32. With detailed text, they can be 30 times as large as the average frame. The bitrate is accurate over time.
 - **Speed** at 1080p (Ryzen 5 8600G): H.264 encoding 4.4 ms with 4 slices, H.264 decoding 4.9 ms, and AV1 decoding 1.3 ms.
 - **Open:**
-  - The software fallbacks never ran on Linux. `build.rs` hides their symbols there, because FFmpeg would otherwise use them instead of its own dav1d and OpenH264. A program that links both needs `-Wl,--exclude-libs,ALL` too.
-  - Not covered without FFmpeg: software AV1 and HEVC encoding, software HEVC decoding, 4:4:4 video, and encoding on NVIDIA GPUs on Linux.
+  - On Linux, the software fallbacks were only tested without the assembly code of `rav1d`, because the machine had no NASM. In debug builds without it, `rav1d` can abort because of its own check for overlapping memory accesses.
+  - `build.rs` hides the symbols of the software fallbacks on Linux, because FFmpeg would otherwise use them instead of its own dav1d and OpenH264. A program that links both needs `-Wl,--exclude-libs,ALL` too.
+  - Not covered without FFmpeg: software AV1 and HEVC encoding, software HEVC decoding, 4:4:4 video, and AV1 on NVIDIA GPUs on Linux.

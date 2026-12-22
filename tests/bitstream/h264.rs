@@ -82,6 +82,15 @@ fn encode_all_streams() -> Vec<Stream> {
             private: &[("rc_mode", "CBR"), ("async_depth", "1")],
             ..DEFAULTS
         },
+        EncoderOptions {
+            name: "h264_nvenc",
+            format: PixelFormat::Nv12,
+            width: 1366,
+            height: 768,
+            max_b_frames: 2,
+            private: &[("preset", "p7")],
+            ..DEFAULTS
+        },
     ];
     encode_streams(&configs, FRAMES)
 }
@@ -584,6 +593,7 @@ fn random_reference_structures_match_ffmpeg() {
         for index in 0..60 {
             let context = format!("stream {stream}, picture {index}");
             let is_idr = index == 0 || random.one_in(25);
+            let mut has_gap = false;
             // Consecutive non-reference pictures would have the same picture order count.
             let is_reference = is_idr || previous.nal_ref_idc == 0 || !random.one_in(4);
             let mut header = SliceHeader {
@@ -599,13 +609,18 @@ fn random_reference_structures_match_ffmpeg() {
                 poc_lsb = 0;
             } else {
                 // FFmpeg doesn't notice gaps after non-reference pictures.
-                let has_gap = previous.nal_ref_idc != 0 && random.one_in(8);
-                let mut missing = if has_gap { random.below(4) as u16 } else { 0 };
+                let may_have_gap = previous.nal_ref_idc != 0 && random.one_in(8);
+                let mut missing = if may_have_gap {
+                    random.below(4) as u16
+                } else {
+                    0
+                };
                 if sps.pic_order_cnt_type != 0 {
                     // FFmpeg computes a wrong picture order count if `frame_num` wraps to zero
                     // within a gap.
                     missing = missing.min(MAX_FRAME_NUM - 1 - prev_ref_frame_num);
                 }
+                has_gap = missing > 0;
                 // The missing pictures count as reference pictures.
                 prev_ref_frame_num = (prev_ref_frame_num + missing) % MAX_FRAME_NUM;
                 header.frame_num = (prev_ref_frame_num + 1) % MAX_FRAME_NUM;
@@ -647,6 +662,9 @@ fn random_reference_structures_match_ffmpeg() {
             let slice = slices(&mut parser, &packet).remove(0);
             assert_eq!(slice.header, header, "{context}");
             dpb.begin_picture(&slice, &mut output).unwrap();
+            if is_idr || has_gap {
+                assert_eq!(dpb.has_inferred_references(), has_gap, "{context}");
+            }
             let [list, _] = dpb.ref_pic_lists(&slice).unwrap();
             let mut luma = [0; BLOCKS];
             let blocks: [Macroblock; BLOCKS] = std::array::from_fn(|i| {
